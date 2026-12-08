@@ -17,7 +17,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
-    """Map tables managed by the Supabase migrations."""
+    """Map tables managed by Alembic."""
 
 
 class Event(Base):

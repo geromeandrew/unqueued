@@ -9,6 +9,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
+from alembic import command
+from alembic.config import Config
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
@@ -26,12 +28,11 @@ def setUpModule():
 
     global test_dsn, db, handle_message
     test_dsn = make_conninfo(database_url, options=f"-c search_path={schema}")
-    migrations = Path(__file__).resolve().parents[1] / "supabase" / "migrations"
-    with psycopg.connect(test_dsn) as connection:
-        for migration in sorted(migrations.glob("*.sql")):
-            connection.execute(migration.read_text(encoding="utf-8"))
-
     unittest.enterModuleContext(isolated_app_modules())
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    config.attributes["database_url"] = test_dsn
+    command.upgrade(config, "head")
+
     with patch.dict(
         os.environ,
         DATABASE_URL=test_dsn,
