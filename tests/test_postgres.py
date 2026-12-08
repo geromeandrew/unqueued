@@ -1,6 +1,8 @@
 import os
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
@@ -24,15 +26,12 @@ def setUpModule():
 
     global test_dsn, db, handle_message
     test_dsn = make_conninfo(database_url, options=f"-c search_path={schema}")
-    migration = (
-        Path(__file__).resolve().parents[1]
-        / "supabase"
-        / "migrations"
-        / "20261208100523_create_tables.sql"
-    )
+    migrations = Path(__file__).resolve().parents[1] / "supabase" / "migrations"
     with psycopg.connect(test_dsn) as connection:
-        connection.execute(migration.read_text(encoding="utf-8"))
+        for migration in sorted(migrations.glob("*.sql")):
+            connection.execute(migration.read_text(encoding="utf-8"))
 
+    unittest.enterModuleContext(isolated_app_modules())
     with patch.dict(
         os.environ,
         DATABASE_URL=test_dsn,
@@ -41,12 +40,26 @@ def setUpModule():
         GOOGLE_REFRESH_TOKEN="fake",
     ):
         from app import db
-        from app.config import settings
         from app.pipeline import handle_message
 
-    database_setting = patch.object(settings, "database_url", test_dsn)
-    database_setting.start()
-    unittest.addModuleCleanup(database_setting.stop)
+
+def unload_app_modules():
+    return {
+        name: sys.modules.pop(name)
+        for name in tuple(sys.modules)
+        if name == "app" or name.startswith("app.")
+    }
+
+
+@contextmanager
+def isolated_app_modules():
+    # app.config creates its settings during import.
+    previous_modules = unload_app_modules()
+    try:
+        yield
+    finally:
+        unload_app_modules()
+        sys.modules.update(previous_modules)
 
 
 def drop_schema(database_url, schema):
