@@ -12,6 +12,7 @@ dependencies = [
     "pydantic-ai-slim[openai]>=2.79.0",
     "pydantic-settings>=2.16.4",
     "python-dotenv>=1.2.4",
+    "sqlalchemy>=2.0.59,<3",
 ]
 
 [dependency-groups]
