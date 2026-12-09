@@ -1,14 +1,14 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event, func, update
+from sqlalchemy import create_engine, event, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.config import settings
-from app.models import Event, Message, Ticket
+from app.models import Event, KnowledgeBase, Message, Ticket
 
 
 _engine = create_engine("postgresql+psycopg://", poolclass=NullPool)
@@ -111,3 +111,36 @@ def save_message(
     )
     with _write_session() as session:
         session.execute(message)
+
+
+def list_sections() -> list[str]:
+    query = select(KnowledgeBase.section).distinct().order_by(KnowledgeBase.section)
+    with _sessions() as session:
+        return list(session.scalars(query))
+
+
+def get_section(section: str) -> list[dict[str, str]]:
+    query = (
+        select(KnowledgeBase.title, KnowledgeBase.content)
+        .where(KnowledgeBase.section == section)
+        .order_by(KnowledgeBase.id)
+    )
+    with _sessions() as session:
+        return [dict(row) for row in session.execute(query).mappings()]
+
+
+def upsert_knowledge_base(entries: list[tuple[str, str, str]]) -> None:
+    if not entries:
+        return
+
+    rows = [
+        {"section": section, "title": title, "content": content}
+        for section, title, content in entries
+    ]
+    statement = insert(KnowledgeBase).values(rows)
+    upsert = statement.on_conflict_do_update(
+        index_elements=[KnowledgeBase.section, KnowledgeBase.title],
+        set_={"content": statement.excluded.content, "updated_at": func.now()},
+    )
+    with _write_session() as session:
+        session.execute(upsert)
