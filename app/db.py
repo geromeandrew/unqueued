@@ -1,83 +1,113 @@
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlalchemy import create_engine, event, func, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.config import settings
+from app.models import Event, Message, Ticket
 
 
-def connect() -> psycopg.Connection:
-    return psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row)
+_engine = create_engine("postgresql+psycopg://", poolclass=NullPool)
+_sessions = sessionmaker(_engine)
+
+
+@event.listens_for(_engine, "do_connect")
+def _use_database_url(dialect, connection_record, connection_args, connection_options):
+    # Let psycopg interpret DATABASE_URL with the same libpq rules as before.
+    connection_args[:] = [settings.database_url]
+
+
+@contextmanager
+def _write_session() -> Iterator[Session]:
+    try:
+        with _sessions.begin() as session:
+            yield session
+    except DBAPIError as error:
+        # The Gmail handler persists str(error) for failed events.
+        raise error.orig from None
 
 
 def start_event(gmail_message_id: str) -> dict | None:
     """Claim a message. Returns None when it is already handled or in progress."""
-    with connect() as conn:
-        return conn.execute(
-            """
-            insert into events (gmail_message_id) values (%s)
-            on conflict (gmail_message_id) do update
-              set attempts = events.attempts + 1, status = 'processing', error = null
-              where events.status = 'failed'
-            returning id, attempts
-            """,
-            (gmail_message_id,),
-        ).fetchone()
+    claim = (
+        insert(Event)
+        .values(gmail_message_id=gmail_message_id)
+        .on_conflict_do_update(
+            index_elements=[Event.gmail_message_id],
+            set_={"attempts": Event.attempts + 1, "status": "processing", "error": None},
+            where=Event.status == "failed",
+        )
+        .returning(Event.id, Event.attempts)
+    )
+    with _write_session() as session:
+        row = session.execute(claim).mappings().one_or_none()
+        return dict(row) if row is not None else None
 
 
 def finish_event(event_id: int, status: str, result: dict) -> None:
-    with connect() as conn:
-        conn.execute(
-            "update events set status = %s, result = %s, processed_at = now() where id = %s",
-            (status, Jsonb(result), event_id),
+    with _write_session() as session:
+        session.execute(
+            update(Event)
+            .where(Event.id == event_id)
+            .values(status=status, result=result, processed_at=func.now())
         )
 
 
 def fail_event(event_id: int, error: str) -> None:
-    with connect() as conn:
-        conn.execute(
-            "update events set status = 'failed', error = %s where id = %s",
-            (error, event_id),
+    with _write_session() as session:
+        session.execute(
+            update(Event).where(Event.id == event_id).values(status="failed", error=error)
         )
 
 
 def upsert_ticket(gmail_thread_id: str, customer_email: str, subject: str) -> int:
-    with connect() as conn:
-        row = conn.execute(
-            """
-            insert into tickets (gmail_thread_id, customer_email, subject)
-            values (%s, %s, %s)
-            on conflict (gmail_thread_id) do update set updated_at = now()
-            returning id
-            """,
-            (gmail_thread_id, customer_email, subject),
-        ).fetchone()
-        return row["id"]
+    upsert = (
+        insert(Ticket)
+        .values(gmail_thread_id=gmail_thread_id, customer_email=customer_email, subject=subject)
+        .on_conflict_do_update(
+            index_elements=[Ticket.gmail_thread_id],
+            set_={"updated_at": func.now()},
+        )
+        .returning(Ticket.id)
+    )
+    with _write_session() as session:
+        return session.execute(upsert).scalar_one()
 
 
 def update_ticket(
     ticket_id: int, status: str, category: str | None = None, proposed_action: str | None = None
 ) -> None:
-    with connect() as conn:
-        conn.execute(
-            """
-            update tickets
-            set status = %s, category = coalesce(%s, category),
-                proposed_action = %s, updated_at = now()
-            where id = %s
-            """,
-            (status, category, proposed_action, ticket_id),
+    with _write_session() as session:
+        session.execute(
+            update(Ticket)
+            .where(Ticket.id == ticket_id)
+            .values(
+                status=status,
+                category=func.coalesce(category, Ticket.category),
+                proposed_action=proposed_action,
+                updated_at=func.now(),
+            )
         )
 
 
 def save_message(
     ticket_id: int, gmail_message_id: str, direction: str, from_address: str, body: str
 ) -> None:
-    with connect() as conn:
-        conn.execute(
-            """
-            insert into messages (ticket_id, gmail_message_id, direction, from_address, body)
-            values (%s, %s, %s, %s, %s)
-            on conflict (gmail_message_id) do nothing
-            """,
-            (ticket_id, gmail_message_id, direction, from_address, body),
+    message = (
+        insert(Message)
+        .inline()
+        .values(
+            ticket_id=ticket_id,
+            gmail_message_id=gmail_message_id,
+            direction=direction,
+            from_address=from_address,
+            body=body,
         )
+        .on_conflict_do_nothing(index_elements=[Message.gmail_message_id])
+    )
+    with _write_session() as session:
+        session.execute(message)
