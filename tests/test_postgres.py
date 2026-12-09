@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import psycopg
@@ -199,6 +199,8 @@ class TicketPersistenceTests(unittest.TestCase):
 
 
 class FakeGmail:
+    address = "support@example.test"
+
     def __init__(self, thread_id, snippet):
         self.calls = []
         self.events_at_label = []
@@ -213,13 +215,41 @@ class FakeGmail:
             },
             "snippet": snippet,
         }
+        self.thread_messages = [self.message]
+        self.fail_after_send = False
+        self.fail_before_send = False
 
     def get_message(self, message_id):
         self.calls.append(("get", message_id))
+        self.message["id"] = message_id
         return self.message
+
+    def get_thread(self, thread_id):
+        self.calls.append(("thread", thread_id))
+        return {"messages": self.thread_messages}
+
+    def is_escalated(self, thread):
+        return any("needs-human" in item.get("labelIds", []) for item in thread["messages"])
+
+    def send_reply(self, message, body, *, reply_id):
+        self.calls.append(("send", message["id"]))
+        if self.fail_before_send:
+            raise RuntimeError("Gmail send outcome unknown")
+        sent = {
+            "id": uuid4().hex,
+            "labelIds": ["SENT"],
+            "payload": {"headers": [{"name": "Message-ID", "value": reply_id}]},
+            "snippet": body,
+        }
+        self.thread_messages.append(sent)
+        if self.fail_after_send:
+            raise RuntimeError("Response lost after Gmail accepted the reply")
+        return sent
 
     def add_label(self, message_id, name):
         self.calls.append(("label", message_id, name))
+        if name == "needs-human":
+            self.message.setdefault("labelIds", []).append(name)
         self.events_at_label.append(
             fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", message_id)
         )
@@ -229,16 +259,76 @@ class FakeGmail:
 
 
 class GmailHandlerTests(unittest.TestCase):
-    def test_success_labels_after_ticket_and_message_commit_and_before_completion(self):
+    def test_guitar_shop_routes_a_follow_up_answer_and_handoff(self):
+        from app.ai.rules import SIGN_OFF
+        from app.ai.schemas import Classification, ReplyDraft
+        from scripts.seed_knowledge_base import main as seed
+
+        db.replace_knowledge_base([
+            ("paddle-boards", "Sizes", "Old board facts"),
+            ("guitar-catalog", "OLD", "Removed catalog entry"),
+        ])
+        seed()
+        self.assertEqual(db.get_section("paddle-boards"), [])
+        self.assertNotIn("OLD", {row["title"] for row in db.get_section("guitar-catalog")})
+
+        models = Mock()
+        models.classify.side_effect = [
+            Classification(section="guitar-catalog", language="en", escalation_rule=None, model_codes=[]),
+            Classification(section="guitar-catalog", language="en", escalation_rule=None, model_codes=["AZES40"]),
+            Classification(section="guitar-care", language="en", escalation_rule="damage", model_codes=["AZES40"]),
+        ]
+        models.draft.side_effect = [
+            ReplyDraft(action="clarify", reply=f"What is your guitar's exact model code?\n\n{SIGN_OFF}",
+                       enough_information=False, promises_an_action=False, evidence_ids=[]),
+            ReplyDraft(action="reply", reply=f"The AZES40 has a T106 tremolo.\n\n{SIGN_OFF}",
+                       enough_information=True, promises_an_action=False, evidence_ids=["guitar-catalog/AZES40"]),
+        ]
+
+        thread_id, first_id, followup_id, handoff_id = (uuid4().hex for _ in range(4))
+        gmail = FakeGmail(thread_id, "Does my AZ Essentials have a tremolo?")
+        damaged = FakeGmail(uuid4().hex, "The neck on my AZES40 is cracked.")
+        with patch("app.ai.graph.get_models", return_value=models):
+            handle_message(gmail, first_id)
+            gmail.message = {**gmail.message, "id": followup_id, "snippet": "The model is AZES40."}
+            gmail.thread_messages.append(gmail.message)
+            handle_message(gmail, followup_id)
+            handle_message(damaged, handoff_id)
+
+        for message_id, reason in (
+            (first_id, "clarification"), (followup_id, "grounded-reply"), (handoff_id, "damage"),
+        ):
+            event = db.get_event_state(message_id)
+            self.assertEqual(event["status"], "processed")
+            self.assertEqual(event["result"]["reason"], reason)
+        self.assertIn("exact model code?", models.classify.call_args_list[1].args[0].history)
+        self.assertIn("https://www.ibanez.com/asia/products/detail/azes40_1p_01.html",
+                      gmail.thread_messages[-1]["snippet"])
+        self.assertIn(("label", handoff_id, "needs-human"), damaged.calls)
+        self.assertEqual(models.draft.call_count, 2)
+
+    def make_decision(self):
+        from app.ai.schemas import Decision
+
+        return Decision(
+            action="reply", section="shipping", reply="Find tracking in Your Orders.",
+            reason="grounded-reply", evidence_ids=["shipping/Orders"],
+        )
+
+    def test_success_labels_after_ticket_and_message_commit_and_completion(self):
         thread_id, message_id = uuid4().hex, uuid4().hex
         gmail = FakeGmail(thread_id, "Please help")
 
-        handle_message(gmail, message_id)
+        with patch("app.pipeline.decide", return_value=self.make_decision()) as decide:
+            handle_message(gmail, message_id)
 
-        self.assertEqual(gmail.calls, [("get", message_id), ("label", message_id, "ai-processed")])
+        self.assertEqual(gmail.calls, [
+            ("get", message_id), ("thread", thread_id), ("send", message_id),
+            ("label", message_id, "ai-processed"),
+        ])
+        self.assertEqual(decide.call_args.args[0].latest_message, "Please help")
         event_at_label = gmail.events_at_label[0]
-        self.assertEqual(event_at_label["status"], "processing")
-        self.assertIsNone(event_at_label["processed_at"])
+        self.assertEqual(event_at_label["status"], "processed")
 
         ticket = fetch_row("SELECT * FROM tickets WHERE gmail_thread_id = %s", thread_id)
         message = gmail.messages_at_label[0]
@@ -252,8 +342,71 @@ class GmailHandlerTests(unittest.TestCase):
         event = fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", message_id)
         self.assertEqual(event["id"], event_at_label["id"])
         self.assertEqual(event["status"], "processed")
-        self.assertEqual(event["result"], {"action": "saved"})
+        self.assertEqual(event["result"], {
+            "action": "reply", "section": "shipping",
+            "reason": "grounded-reply", "proposed_action": None,
+            "evidence_ids": ["shipping/Orders"],
+        })
         self.assertIsNotNone(event["processed_at"])
+
+    def test_retry_recovers_sent_reply_without_generating_or_sending_again(self):
+        thread_id, message_id = uuid4().hex, uuid4().hex
+        gmail = FakeGmail(thread_id, "How does tracking work?")
+        gmail.fail_after_send = True
+        with patch("app.pipeline.decide", return_value=self.make_decision()) as decide:
+            with self.assertRaisesRegex(RuntimeError, "Response lost"):
+                handle_message(gmail, message_id)
+            handle_message(gmail, message_id)
+            decide.assert_called_once()
+
+        self.assertEqual(gmail.calls.count(("send", message_id)), 1)
+        saved = fetch_row(
+            "SELECT * FROM messages WHERE gmail_message_id = %s", gmail.thread_messages[-1]["id"]
+        )
+        self.assertEqual(saved["direction"], "out")
+        self.assertEqual(saved["body"], self.make_decision().reply)
+        event = fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", message_id)
+        self.assertEqual(event["result"]["action"], "reply")
+
+    def test_retry_routes_uncertain_send_to_human_without_resending(self):
+        thread_id, message_id = uuid4().hex, uuid4().hex
+        gmail = FakeGmail(thread_id, "How does tracking work?")
+        gmail.fail_before_send = True
+        with patch("app.pipeline.decide", return_value=self.make_decision()) as decide:
+            with self.assertRaisesRegex(RuntimeError, "outcome unknown"):
+                handle_message(gmail, message_id)
+            handle_message(gmail, message_id)
+            decide.assert_called_once()
+
+        self.assertEqual(gmail.calls.count(("send", message_id)), 1)
+        self.assertIn(("label", message_id, "needs-human"), gmail.calls)
+        event = fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", message_id)
+        self.assertEqual(event["result"]["reason"], "delivery-unconfirmed")
+        ticket = fetch_row("SELECT * FROM tickets WHERE gmail_thread_id = %s", thread_id)
+        self.assertEqual(ticket["status"], "escalated")
+
+    def test_handoff_label_prevents_automation_on_later_email(self):
+        from app.ai.schemas import Decision
+
+        thread_id, message_id = uuid4().hex, uuid4().hex
+        gmail = FakeGmail(thread_id, "Send me a new shelf")
+        decision = Decision(
+            action="escalate", section="shelving", reply="A colleague will reply.",
+            reason="fulfillment-review", proposed_action="ship-panels",
+        )
+        with patch("app.pipeline.decide", return_value=decision) as decide:
+            handle_message(gmail, message_id)
+            later_id = uuid4().hex
+            gmail.message = {**gmail.message, "id": later_id, "labelIds": []}
+            gmail.thread_messages.append(gmail.message)
+            handle_message(gmail, later_id)
+            decide.assert_called_once()
+
+        ticket = fetch_row("SELECT * FROM tickets WHERE gmail_thread_id = %s", thread_id)
+        self.assertEqual(ticket["proposed_action"], "ship-panels")
+        later = fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", later_id)
+        self.assertEqual(later["status"], "skipped")
+        self.assertEqual(later["result"]["reason"], "thread-is-escalated")
 
     def test_no_claim_labels_without_fetching_or_processing(self):
         message_id = uuid4().hex
@@ -295,5 +448,6 @@ class GmailHandlerTests(unittest.TestCase):
 
         self.assertEqual(len(set(ticket_ids)), 1)
         self.assertEqual(len(set(event_ids)), 1)
+        self.assertIsNone(db.start_event(message_id))
         self.assertEqual(gmail.events_at_label, [event])
         self.assertEqual(gmail.messages_at_label, [None])

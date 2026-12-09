@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event, func, select, update
+from sqlalchemy import create_engine, delete, event, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
@@ -9,6 +9,8 @@ from sqlalchemy.pool import NullPool
 
 from app.config import settings
 from app.models import Event, KnowledgeBase, Message, Ticket
+
+MAX_EVENT_ATTEMPTS = 3
 
 
 _engine = create_engine("postgresql+psycopg://", poolclass=NullPool)
@@ -32,14 +34,14 @@ def _write_session() -> Iterator[Session]:
 
 
 def start_event(gmail_message_id: str) -> dict | None:
-    """Claim a message. Returns None when it is already handled or in progress."""
+    """Claim a message if it is new or has a retry remaining."""
     claim = (
         insert(Event)
         .values(gmail_message_id=gmail_message_id)
         .on_conflict_do_update(
             index_elements=[Event.gmail_message_id],
             set_={"attempts": Event.attempts + 1, "status": "processing", "error": None},
-            where=Event.status == "failed",
+            where=(Event.status == "failed") & (Event.attempts < MAX_EVENT_ATTEMPTS),
         )
         .returning(Event.id, Event.attempts)
     )
@@ -54,6 +56,23 @@ def finish_event(event_id: int, status: str, result: dict) -> None:
             update(Event)
             .where(Event.id == event_id)
             .values(status=status, result=result, processed_at=func.now())
+        )
+
+
+def get_event_state(gmail_message_id: str) -> dict | None:
+    query = select(Event.status, Event.result, Event.attempts).where(
+        Event.gmail_message_id == gmail_message_id
+    )
+    with _sessions() as session:
+        row = session.execute(query).mappings().one_or_none()
+        return dict(row) if row is not None else None
+
+
+def stage_delivery(event_id: int, decision: dict) -> None:
+    """Record the decision before the first Gmail send attempt."""
+    with _write_session() as session:
+        session.execute(
+            update(Event).where(Event.id == event_id).values(result={"pending_delivery": decision})
         )
 
 
@@ -129,7 +148,10 @@ def get_section(section: str) -> list[dict[str, str]]:
         return [dict(row) for row in session.execute(query).mappings()]
 
 
-def upsert_knowledge_base(entries: list[tuple[str, str, str]]) -> None:
+def replace_knowledge_base(
+    entries: list[tuple[str, str, str]], *, retired_sections: tuple[str, ...] = ()
+) -> None:
+    """Publish the snapshot and remove obsolete entries from its managed sections."""
     if not entries:
         return
 
@@ -144,3 +166,9 @@ def upsert_knowledge_base(entries: list[tuple[str, str, str]]) -> None:
     )
     with _write_session() as session:
         session.execute(upsert)
+        managed_sections = {entry[0] for entry in entries} | set(retired_sections)
+        keys = [(section, title) for section, title, _ in entries]
+        session.execute(delete(KnowledgeBase).where(
+            KnowledgeBase.section.in_(managed_sections),
+            tuple_(KnowledgeBase.section, KnowledgeBase.title).not_in(keys),
+        ))

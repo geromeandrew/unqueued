@@ -1,6 +1,7 @@
 import logging
 import time
 
+from app.ai.graph import get_models
 from app.config import settings
 from app.gmail import Gmail
 from app.pipeline import handle_message
@@ -21,6 +22,7 @@ def poll_once() -> int:
 
 
 def main() -> None:
+    get_models()  # Validate model client configuration before claiming messages.
     logger.info("Polling every %s seconds", settings.poll_interval_seconds)
     while True:
         try:
