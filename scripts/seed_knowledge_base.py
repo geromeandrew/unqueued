@@ -1,9 +1,7 @@
 from pathlib import Path
 
-from app import db
-
-
 KNOWLEDGE_BASE_DIR = Path(__file__).resolve().parents[1] / "knowledge_base"
+RETIRED_SECTIONS = ("paddle-boards", "shelving", "returns-and-warranty", "shipping")
 
 
 def parse(path: Path) -> list[tuple[str, str, str]]:
@@ -16,12 +14,20 @@ def parse(path: Path) -> list[tuple[str, str, str]]:
 
 
 def main() -> None:
+    from app import db
+
     paths = sorted(KNOWLEDGE_BASE_DIR.glob("*.md"))
     if not paths:
         raise FileNotFoundError(f"No Markdown files found in {KNOWLEDGE_BASE_DIR}")
 
     sections = [(path.stem, parse(path)) for path in paths]
-    db.upsert_knowledge_base([entry for _, entries in sections for entry in entries])
+    for section, entries in sections:
+        if not entries or any(not title or not content for _, title, content in entries):
+            raise ValueError(f"Empty knowledge-base section or entry: {section}")
+    db.replace_knowledge_base(
+        [entry for _, entries in sections for entry in entries],
+        retired_sections=RETIRED_SECTIONS,
+    )
     for section, entries in sections:
         print(f"{section}: {len(entries)} entries")
 

@@ -1,9 +1,13 @@
 import base64
+from email.headerregistry import Address
 from email.message import EmailMessage
+from email.utils import parseaddr
+from hashlib import sha256
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
+from app.ai.rules import SHOP_NAME
 from app.config import settings
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
@@ -58,14 +62,17 @@ class Gmail:
         label_id = self.label_ids[ESCALATED_LABEL]
         return any(label_id in m.get("labelIds", []) for m in thread["messages"])
 
-    def send_reply(self, message: dict, body: str) -> dict:
+    def send_reply(self, message: dict, body: str, *, reply_id: str | None = None) -> dict:
         headers = get_headers(message)
         subject = headers.get("subject", "")
         reply = EmailMessage()
+        reply["From"] = Address(display_name=SHOP_NAME, addr_spec=self.address)
         reply["To"] = headers.get("reply-to") or headers["from"]
         reply["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
         reply["In-Reply-To"] = headers["message-id"]
         reply["References"] = f"{headers.get('references', '')} {headers['message-id']}".strip()
+        if reply_id is not None:
+            reply["Message-ID"] = reply_id
         reply.set_content(body)
         raw = base64.urlsafe_b64encode(reply.as_bytes()).decode()
         return self.users.messages().send(
@@ -108,12 +115,28 @@ def strip_quoted(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def format_thread(thread: dict, own_address: str) -> str:
-    """Render a Gmail thread as plain text, oldest message first."""
-    first = get_headers(thread["messages"][0])
-    parts = [f"Subject: {first.get('subject', '')}"]
-    for message in thread["messages"]:
-        sender = get_headers(message).get("from", "")
-        role = "Harbor & Pine support" if own_address.lower() in sender.lower() else "Customer"
-        parts.append(f"{role} ({sender}):\n{strip_quoted(get_body(message))}")
+def format_history(messages: list[dict], own_address: str) -> str:
+    """Render prior messages without sending raw From headers to the model."""
+    parts = []
+    for message in messages:
+        sender = parseaddr(get_headers(message).get("from", ""))[1]
+        support = "SENT" in message.get("labelIds", []) or sender.lower() == own_address.lower()
+        role = "Support" if support else "Customer"
+        parts.append(f"{role}:\n{strip_quoted(get_body(message))}")
     return "\n\n".join(parts)
+
+
+def automatic_reply_id(message_id: str, own_address: str) -> str:
+    digest = sha256(message_id.encode("utf-8")).hexdigest()
+    return f"<unqueued.{digest}@{own_address.rsplit('@', 1)[-1]}>"
+
+
+def find_sent_reply(thread: dict, reply_id: str) -> dict | None:
+    return next(
+        (
+            message for message in thread["messages"]
+            if "SENT" in message.get("labelIds", [])
+            and get_headers(message).get("message-id") == reply_id
+        ),
+        None,
+    )

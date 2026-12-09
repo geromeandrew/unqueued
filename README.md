@@ -1,39 +1,50 @@
 # Unqueued
 
-## Database migrations
+Unqueued is a customer support email worker for the fictional Unqueued Guitar Shop. It polls Gmail, answers supported guitar questions using an approved knowledge base, and hands sensitive or unsupported requests to a person.
 
-Alembic manages Unqueued's tables in PostgreSQL, including on Supabase. Set
-`DATABASE_URL` in your shell or in `.env` to a PostgreSQL connection string for
-the database you want to migrate. Use a database role that owns the application
-tables or can create and alter them.
+The worker uses LangGraph to coordinate classification, retrieval, drafting and policy checks, OpenAI through LangChain for structured model calls, and PostgreSQL for knowledge and support records. Python validates decisions before delivery. Damage, order, stock, price, return, warranty claim and attachment cases are handed off.
 
-For a database where the Unqueued tables have yet to be created, run:
+## Getting started
+
+You need Python 3.13, [uv](https://docs.astral.sh/uv/), PostgreSQL, OpenAI API access and Gmail OAuth credentials. From the project directory:
+
+```powershell
+uv sync --locked
+Copy-Item .env.example .env
+```
+
+Fill in `.env` with the database URL, Gmail OAuth values and OpenAI API key. Migrate the database and seed the knowledge base:
 
 ```powershell
 uv run alembic upgrade head
-uv run alembic current
+uv run python -m scripts.seed_knowledge_base
 ```
 
-For a local database that already has the original Supabase migration, verify
-that all four tables and their constraints and row-level security match
-revision `0001` before running `uv run alembic stamp 0001`. Stamping records the
-revision without executing its SQL.
-
-### Generate a migration from the models
-
-With `DATABASE_URL` pointing to a development database at the current revision,
-edit the models in `app/models.py` and run:
+Try a decision without reading or sending Gmail:
 
 ```powershell
-uv run alembic revision --autogenerate -m "describe the schema change"
+uv run python -m scripts.try_pipeline "What is the difference between the AZES31 and AZES40 bridges?"
 ```
 
-Review the new revision in `migrations/versions/`. Write explicit operations for
-renames, table removals, data backfills, and row-level security changes. Apply
-the migration locally with `uv run alembic upgrade head` and commit it with the
-model changes. For deployment, run `uv run alembic upgrade head` against the
-target database.
+To process email, configure a dedicated test inbox and start the worker:
 
-`supabase start` can still run the local Supabase stack. After a local Supabase
-database reset, run Alembic against the local database to recreate Unqueued's
-tables.
+```powershell
+uv run python -m app.poller
+```
+
+The worker can send real replies. The FastAPI app provides a health endpoint and does not need to run for the poller.
+
+## Tests and documentation
+
+Run the offline AI pipeline tests with:
+
+```powershell
+uv run python -m unittest tests.test_ai_pipeline -v
+```
+
+The full suite also requires `UNQUEUED_TEST_DATABASE_URL` pointing to a disposable PostgreSQL database; run it with `uv run python -m unittest discover -v`.
+
+- [Engineering guide](ENGINEERING.md): architecture, operations, implementation and database migrations.
+- [AI pipeline walkthrough](docs/ai-pipeline.md): graph, model contracts, safeguards and evaluation.
+- [LangGraph tutorial](docs/langgraph-tutorial.md): build up the workflow step by step.
+- [Glossary](GLOSSARY.md): project terminology.
