@@ -1,6 +1,8 @@
 import logging
 import time
 
+from app import db
+
 from app.ai.graph import get_models
 from app.config import settings
 from app.gmail import Gmail
@@ -22,6 +24,8 @@ def poll_once() -> int:
 
 
 def main() -> None:
+    if db.get_client_setup() is None:
+        raise SystemExit("Publish a Client setup before starting the worker.")
     get_models()  # Validate model client configuration before claiming messages.
     logger.info("Polling every %s seconds", settings.poll_interval_seconds)
     while True:

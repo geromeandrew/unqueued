@@ -25,7 +25,7 @@ flowchart LR
     adapter --> request["SupportRequest"]
     request --> graph["LangGraph support workflow"]
     graph -->|"classify and draft"| openai["OpenAI via ChatOpenAI"]
-    graph -->|"retrieve approved entries"| kb["Postgres knowledge_base"]
+    graph -->|"retrieve approved entries"| kb["Postgres client_setup"]
     graph --> decision["Decision"]
     decision --> adapter
     adapter -->|"send and apply labels"| inbox
@@ -97,7 +97,7 @@ email = request.model_dump_json(exclude={"has_attachments"})
 result = runnable.invoke([SystemMessage(content=prompt), HumanMessage(content=email)])
 ```
 
-`classify()` passes `CLASSIFIER_PROMPT`. It asks the model to interpret the latest email, pick a topic and distinguish cases that need a person. Damage and requests that need shop records go to a colleague. `draft()` builds a different system message by appending the detected language and retrieved knowledge as JSON to `DRAFT_PROMPT`. Both calls send customer data as a separate user message and instruct the model to treat it as untrusted input. The Gmail-derived attachment flag stays in Python.
+`classify()` uses the published Client name, topics, Handoff rules, and guidance. `draft()` adds the Client tone, language, and retrieved knowledge. Both stages send customer data separately as an untrusted user message. The attachment flag stays in Python.
 
 `_invoke()` logs the stage, latency and token counts when a response returns. Provider or parsing errors and unusable parsed results become `ModelResponseError`, which gives the graph a single failure path for each model stage. Customer-provided personal details in the subject or text can reach OpenAI. Use synthetic examples when inspecting prompts and outputs.
 
@@ -105,11 +105,11 @@ result = runnable.invoke([SystemMessage(content=prompt), HumanMessage(content=em
 
 The [seed script](../scripts/seed_knowledge_base.py) publishes the Markdown snapshot in a transaction. The filename becomes the section and each second-level heading becomes an entry title. For example, `AZES31` becomes the evidence ID `guitar-catalog/AZES31`.
 
-Retrieval loads the two shop policy sections and the classified topic. A comparison can use named models across families. A broad catalog question receives the full regional snapshot. A model-specific care question can use care and catalog facts together. Factual entries carry approved HTTPS source links. Missing entries or context above 64,000 characters lead to `knowledge-unavailable`. A database exception follows the poller's event retry path.
+Retrieval selects approved facts for the classified topic from the request's setup. The guitar shop example also matches exact models and families. Missing facts, unknown models, and overly large contexts lead to a Handoff.
 
 ### 3.4 Build and invoke the graph
 
-`build_graph(classify, draft, get_section)` takes three callables. In production, `get_pipeline()` connects those parameters to the model adapter and PostgreSQL. The offline tests supply fixed functions for the same parameters. The workflow structure is shared across both uses.
+`build_client_pipeline(setup)` connects the model adapter to one published Client setup for the request. Offline tests can also pass fixed model and knowledge functions to `build_graph()`.
 
 ```python
 class SupportState(TypedDict):
@@ -140,15 +140,9 @@ return builder.compile()
 | `draft_reply()` | `draft` or `escalation_reason="drafter-unavailable"` | Both paths go to `decide`. |
 | `decide` | `{"decision": decide_reply(state)}` | The graph ends with a Python-generated `Decision` in state. |
 
-The public `decide()` function takes a `SupportRequest` and invokes the compiled graph.
+The public `decide()` function reads the active Client setup, bounds the history, and invokes the graph with the request.
 
-```python
-def decide(request: SupportRequest) -> Decision:
-    bounded = request.model_copy(update={"history": request.history[-MAX_HISTORY_CHARS:]})
-    return get_pipeline().invoke({"request": bounded})["decision"]
-```
-
-The history bound retains the most recent 12,000 characters. Before calling OpenAI, `classify_email()` rejects a blank latest body, a latest body over 8,000 characters, or a subject over 500 characters. For a normal-size email with an attachment, classification can still supply the acknowledgement language. The attachment flag redirects the graph to the final node, and the file bytes stay in Gmail. The compiled graph is cached per process. Each invocation gets its own state. `get_models()` caches the OpenAI clients separately, which lets the CLI render the graph without initializing a provider connection.
+The history bound retains the most recent 12,000 characters. Before calling OpenAI, `classify_email()` rejects a blank latest body, a latest body over 8,000 characters, or a subject over 500 characters. The attachment flag routes directly to a Handoff, and the file bytes stay in Gmail. Each invocation gets its own state. `get_models()` caches the OpenAI clients separately, which lets the CLI render the graph without initializing a provider connection.
 
 ### 3.5 Turn draft fields into a policy decision
 

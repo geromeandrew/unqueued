@@ -10,6 +10,7 @@ from app.ai.openai_models import ModelResponseError, OpenAIModels
 from app.ai.approval import supported_catalog_reply
 from app.ai.rules import SIGN_OFF, acknowledgement, valid_reply
 from app.ai.schemas import Classification, Decision, ReplyDraft, SupportRequest
+from app.client_setup import ClientSetup
 from app.handoff import customer_message_handoff
 
 MAX_LATEST_MESSAGE_CHARS = 8_000
@@ -41,6 +42,7 @@ def build_graph(
     *,
     get_sections: Callable[[tuple[str, ...]], dict[str, list[dict[str, str]]]] | None = None,
     review: Callable[[SupportRequest, str, list[KnowledgeEntry]], bool] | None = None,
+    setup: ClientSetup | None = None,
 ):
     def classify_email(state: SupportState) -> StateUpdate:
         request = state["request"]
@@ -62,7 +64,9 @@ def build_graph(
         updates: StateUpdate = {"classification": classification}
         if classification.escalation_rule:
             updates["escalation_reason"] = classification.escalation_rule
-        elif classification.section == "other":
+        elif classification.section == "other" or (
+            setup is not None and classification.section not in setup.topics
+        ):
             updates["escalation_reason"] = "out-of-scope"
         return updates
 
@@ -71,7 +75,7 @@ def build_graph(
         if classification is None:
             raise ValueError("Classification is required before knowledge retrieval")
         try:
-            entries = retrieve(classification, get_section, get_sections=get_sections)
+            entries = retrieve(classification, get_section, get_sections=get_sections, setup=setup)
         except KnowledgeError as error:
             return {"escalation_reason": str(error)}
         return {"entries": entries}
@@ -93,7 +97,10 @@ def build_graph(
         return "decide" if "escalation_reason" in state else "draft"
 
     def make_decision(state: SupportState) -> StateUpdate:
-        return {"decision": decide_reply(state, review=review)}
+        decision = decide_reply(state, review=review, setup=setup)
+        if setup is not None:
+            decision = decision.model_copy(update={"sender_name": setup.sender_name})
+        return {"decision": decision}
 
     builder = StateGraph(SupportState)
     _ = builder.add_node("classify", classify_email)  # pyright: ignore[reportUnknownMemberType]
@@ -112,14 +119,17 @@ def decide_reply(
     state: SupportState,
     *,
     review: Callable[[SupportRequest, str, list[KnowledgeEntry]], bool] | None = None,
+    setup: ClientSetup | None = None,
 ) -> Decision:
     classification = state.get("classification")
     section = classification.section if classification else "other"
     language = classification.language if classification else "en"
+    sign_off = setup.sign_off if setup is not None else SIGN_OFF
 
     def escalate(reason: str) -> Decision:
         return Decision(
-            action="escalate", section=section, reply=acknowledgement(language),
+            action="escalate", section=section,
+            reply=acknowledgement(language, setup.acknowledgements if setup else None, sign_off),
             reason=reason,
         )
 
@@ -136,10 +146,13 @@ def decide_reply(
     body = draft.reply.strip()
     # Older drafts and cached prompts may still include a sign-off.
     rest, _, last_line = body.rpartition("\n")
-    if last_line.strip().removesuffix(".") in {SIGN_OFF, "Unqueued Guitar Shop support"}:
+    sign_offs = {sign_off}
+    if setup is None or setup.guitar_catalog_compatibility:
+        sign_offs.update({SIGN_OFF, "Unqueued Guitar Shop support"})
+    if last_line.strip().removesuffix(".") in sign_offs:
         body = rest.rstrip()
-    reply = f"{body}\n\n{SIGN_OFF}"
-    if not valid_reply(reply, language) or "://" in body or "www." in body.lower():
+    reply = f"{body}\n\n{sign_off}"
+    if not valid_reply(reply, language, sign_off) or "://" in body or "www." in body.lower():
         return escalate("invalid-draft")
     if draft.action == "clarify":
         question_marks = "?？؟"
@@ -158,7 +171,9 @@ def decide_reply(
     cited_ids = sorted(set(draft.evidence_ids))
     if not cited_ids or not set(cited_ids) <= evidence.keys():
         return escalate("invalid-evidence")
-    if not supported_catalog_reply(body, classification.model_codes, entries, cited_ids):
+    if (setup is None or setup.guitar_catalog_compatibility) and not supported_catalog_reply(
+        body, classification.model_codes, entries, cited_ids
+    ):
         return escalate("unsupported-catalog-claim")
     if review is not None:
         cited_entries = [entry for entry in entries if entry.evidence_id in cited_ids]
@@ -169,8 +184,8 @@ def decide_reply(
         if not supported:
             return escalate("unsupported-reply")
     links = "\n".join(dict.fromkeys(evidence[evidence_id] for evidence_id in cited_ids))
-    reply = f"{body}\n\n{links}\n\n{SIGN_OFF}"
-    if not valid_reply(reply, language):
+    reply = f"{body}\n\n{links}\n\n{sign_off}"
+    if not valid_reply(reply, language, sign_off):
         return escalate("invalid-draft")
     return Decision(
         action="reply", section=section, reply=reply, reason="grounded-reply",
@@ -185,24 +200,17 @@ def get_models() -> OpenAIModels:
     return OpenAIModels(settings.classifier_model, settings.agent_model)
 
 
-@cache
-def get_pipeline():
-    def get_section(section: str) -> list[dict[str, str]]:
-        from app import db
-
-        return db.get_section(section)
-
-    def get_sections(sections: tuple[str, ...]) -> dict[str, list[dict[str, str]]]:
-        from app import db
-
-        return db.get_sections(sections)
-
+def build_client_pipeline(setup: ClientSetup):
     return build_graph(
-        lambda request: get_models().classify(request),
-        lambda request, classification, entries: get_models().draft(request, classification, entries),
-        get_section,
-        get_sections=get_sections,
-        review=lambda request, body, entries: get_models().review(request, body, entries),
+        lambda request: get_models().classify(request, setup=setup),
+        lambda request, classification, entries: get_models().draft(
+            request, classification, entries, setup=setup,
+        ),
+        lambda _: [],
+        review=lambda request, body, entries: get_models().review(
+            request, body, entries, setup=setup,
+        ),
+        setup=setup,
     )
 
 
@@ -212,6 +220,12 @@ def decide(
     pipeline: CompiledStateGraph[SupportState, None, SupportState, SupportState] | None = None,
 ) -> Decision:
     bounded = request.model_copy(update={"history": request.history[-MAX_HISTORY_CHARS:]})
-    graph = get_pipeline() if pipeline is None else pipeline
-    result = graph.invoke({"request": bounded})  # pyright: ignore[reportUnknownMemberType]
+    if pipeline is None:
+        from app import db
+
+        setup = db.get_client_setup()
+        if setup is None:
+            raise RuntimeError("Publish a Client setup before processing support email")
+        pipeline = build_client_pipeline(setup)
+    result = pipeline.invoke({"request": bounded})  # pyright: ignore[reportUnknownMemberType]
     return cast(Decision, result["decision"])

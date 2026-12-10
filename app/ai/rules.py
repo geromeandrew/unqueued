@@ -23,18 +23,21 @@ ENGLISH_COMMITMENT = re.compile(
 )
 
 
-def acknowledgement(language: str) -> str:
+def acknowledgement(
+    language: str, messages: dict[str, str] | None = None, sign_off: str = SIGN_OFF,
+) -> str:
     code = language.strip().lower().split("-")[0]
-    return f"{ACKNOWLEDGEMENTS.get(code, ACKNOWLEDGEMENTS['en'])}\n\n{SIGN_OFF}"
+    messages = ACKNOWLEDGEMENTS if messages is None else messages
+    return f"{messages.get(code, messages['en'])}\n\n{sign_off}"
 
 
-def valid_reply(reply: str, language: str) -> bool:
+def valid_reply(reply: str, language: str, sign_off: str = SIGN_OFF) -> bool:
     # The English scan supplements the model's promise flag. Other language codes
     # can contain ordinary words that look like English AI terminology.
     is_english = language.strip().lower().split("-")[0] == "en"
     return (
-        reply.endswith(f"\n{SIGN_OFF}")
-        and bool(reply.removesuffix(SIGN_OFF).strip())
+        reply.endswith(f"\n{sign_off}")
+        and bool(reply.removesuffix(sign_off).strip())
         and len(reply.split()) <= 150
         and len(reply) <= 1500
         and all(char.isprintable() or char == "\n" for char in reply)

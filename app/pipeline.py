@@ -100,9 +100,9 @@ def process(
         if newer and decision.action != "escalate":
             return "skipped", {"reason": "newer-customer-message"}
         db.stage_delivery(event_id, decision.model_dump(mode="json"))
-        sent = gmail.send_reply(message, decision.reply, reply_id=reply_id)
+        sent = gmail.send_reply(message, decision.reply, reply_id=reply_id, sender_name=decision.sender_name)
 
-    result = decision.model_dump(mode="json", exclude={"reply"})
+    result = decision.model_dump(mode="json", exclude={"reply", "sender_name"})
     if sent is not None:
         db.save_message(ticket_id, sent["id"], "out", gmail.address, decision.reply)
     else:

@@ -71,11 +71,14 @@ class Gmail:
         label_id = self.label_ids[ESCALATED_LABEL]
         return any(label_id in m.get("labelIds", []) for m in thread["messages"])
 
-    def send_reply(self, message: dict[str, Any], body: str, *, reply_id: str | None = None) -> dict[str, Any]:
+    def send_reply(
+        self, message: dict[str, Any], body: str, *,
+        reply_id: str | None = None, sender_name: str | None = None,
+    ) -> dict[str, Any]:
         headers = get_headers(message)
         subject = headers.get("subject", "")
         reply = EmailMessage()
-        reply["From"] = Address(display_name=SHOP_NAME, addr_spec=self.address)
+        reply["From"] = Address(display_name=sender_name or SHOP_NAME, addr_spec=self.address)
         reply["To"] = headers.get("reply-to") or headers["from"]
         reply["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
         reply["In-Reply-To"] = headers["message-id"]
