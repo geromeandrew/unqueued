@@ -44,6 +44,9 @@ def retrieve(
     if section == "guitar-care" and classification.model_codes:
         sections += ("guitar-catalog",)
     requested = {code.strip().upper() for code in classification.model_codes if code.strip()}
+    if "AZ ESSENTIALS" in requested:
+        requested.remove("AZ ESSENTIALS")
+        requested.add("AZES")
     snapshot = get_sections(sections) if get_sections else {name: get_section(name) for name in sections}
     entries = []
     size = 0
@@ -52,9 +55,19 @@ def retrieve(
         if not rows:
             raise KnowledgeError("knowledge-unavailable")
         if name == "guitar-catalog" and requested:
-            rows = [row for row in rows if row["title"].upper() in requested]
-            if {row["title"].upper() for row in rows} != requested:
+            matched_rows = []
+            matched_codes: set[str] = set()
+            for row in rows:
+                selectors = {row["title"].upper()}
+                family_field = row["content"].partition(" | ")[0]
+                if family_field.startswith("Family: "):
+                    selectors.add(family_field.removeprefix("Family: ").strip().upper())
+                if matches := selectors & requested:
+                    matched_rows.append(row)
+                    matched_codes.update(matches)
+            if matched_codes != requested:
                 raise KnowledgeError("unknown-model-code")
+            rows = matched_rows
         for row in rows:
             entry = approved_entry(name, row["title"], row["content"])
             size += len(entry.evidence_id) + len(entry.content) + len(entry.source or "")

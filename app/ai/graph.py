@@ -133,13 +133,17 @@ def decide_reply(
         return escalate("draft-escalation")
     if draft.promises_an_action:
         return escalate("draft-promises-action")
-    reply = draft.reply.strip()
-    if not valid_reply(reply, language) or "://" in reply or "www." in reply.lower():
+    body = draft.reply.strip()
+    # Older drafts and cached prompts may still include a sign-off.
+    rest, _, last_line = body.rpartition("\n")
+    if last_line.strip().removesuffix(".") in {SIGN_OFF, "Unqueued Guitar Shop support"}:
+        body = rest.rstrip()
+    reply = f"{body}\n\n{SIGN_OFF}"
+    if not valid_reply(reply, language) or "://" in body or "www." in body.lower():
         return escalate("invalid-draft")
-    body = reply.removesuffix(SIGN_OFF).rstrip()
     if draft.action == "clarify":
         question_marks = "?？؟"
-        if draft.evidence_ids or body[-1] not in question_marks or sum(
+        if draft.evidence_ids or not body or body[-1] not in question_marks or sum(
             body.count(mark) for mark in question_marks
         ) != 1:
             return escalate("invalid-clarification")

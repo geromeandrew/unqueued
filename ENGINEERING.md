@@ -289,7 +289,7 @@ result = runnable.invoke([SystemMessage(content=prompt), HumanMessage(content=em
 
 The [seed script](scripts/seed_knowledge_base.py) publishes the Markdown snapshot in a transaction. The filename becomes the section and each second-level heading becomes an entry title. For example, `AZES31` becomes the evidence ID `guitar-catalog/AZES31`.
 
-Retrieval loads the two shop policy sections and the classified topic. A comparison can use named models across families. A broad catalog question receives the full regional snapshot. A model-specific care question can use care and catalog facts together. Factual entries carry approved HTTPS source links. Missing entries or context above 64,000 characters lead to `knowledge-unavailable`. A database exception follows the poller's event retry path.
+Retrieval loads the two shop policy sections and the classified topic. Model codes and family names select matching catalog entries; the alias `AZ Essentials` resolves to the AZES family. A comparison can use named models across families. A broad catalog question receives the full regional snapshot. A model-specific care question can use care and catalog facts together. Factual entries carry approved HTTPS source links. Missing sections, unknown models, invalid entries, and context above 64,000 characters produce distinct handoff reasons. A database exception follows the poller's event retry path.
 
 ### 3.4 Build and invoke the graph
 
@@ -338,7 +338,7 @@ The history bound retains the most recent 12,000 characters. Before calling Open
 
 `decide_reply()` first checks for an early handoff reason. Handoffs use one of the fixed acknowledgement templates in `rules.py`, with English as the fallback.
 
-Factual replies must cite retrieved entries. Python appends their source links and checks the final wording, length, and sign-off. A clarification must end in a single question and carry no evidence IDs. “Does my AZ Essentials have a tremolo?” can get a model-code question. Replying “AZES40” in the same thread can then get a sourced answer.
+Factual replies must cite retrieved entries. The writer returns the email body, and Python adds the sign-off and approved source links before checking the final wording and length. A separate model reviews factual claims against the cited entries. The sign-off entry in retrieved tone guidance is excluded from the writer context so a stale database value cannot conflict with the application's sign-off. A clarification must end in a single question and carry no evidence IDs. “Does my AZ Essentials have a tremolo?” can get a model-code question. Replying “AZES40” in the same thread can then get a sourced answer.
 
 Evidence validation checks which entries the draft cited. Live evaluations should also check each factual claim against its source.
 
