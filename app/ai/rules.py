@@ -8,7 +8,7 @@ ACKNOWLEDGEMENTS = {
     "it": "Buongiorno,\n\ngrazie per il messaggio. Il nostro team ti risponderà.",
     "pt": "Olá,\n\nObrigado pela mensagem. Nossa equipe vai responder.",
 }
-SHOP_NAME = "Unqueued Guitar Shop"
+SHOP_NAME = "Unqueued"
 SIGN_OFF = f"{SHOP_NAME} support"
 
 INTERNAL_TERMS = re.compile(
