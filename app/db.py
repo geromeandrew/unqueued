@@ -1,3 +1,4 @@
+from typing import Any
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -30,10 +31,22 @@ def _write_session() -> Iterator[Session]:
             yield session
     except DBAPIError as error:
         # The Gmail handler persists str(error) for failed events.
-        raise error.orig from None
+        if isinstance(error.orig, BaseException):
+            raise error.orig from None
+        raise
 
 
-def start_event(gmail_message_id: str) -> dict | None:
+@contextmanager
+def delivery_lock(message_id: str) -> Iterator[bool]:
+    """The database releases this session lock when a worker disconnects."""
+    with _engine.connect() as connection:
+        acquired = connection.scalar(
+            select(func.pg_try_advisory_lock(func.hashtextextended(message_id, 0)))
+        )
+        yield bool(acquired)
+
+
+def start_event(gmail_message_id: str, *, recover: bool = False) -> dict[str, Any] | None:
     """Claim a message if it is new or has a retry remaining."""
     claim = (
         insert(Event)
@@ -41,7 +54,10 @@ def start_event(gmail_message_id: str) -> dict | None:
         .on_conflict_do_update(
             index_elements=[Event.gmail_message_id],
             set_={"attempts": Event.attempts + 1, "status": "processing", "error": None},
-            where=(Event.status == "failed") & (Event.attempts < MAX_EVENT_ATTEMPTS),
+            where=(
+                ((Event.status == "failed") & (Event.attempts < MAX_EVENT_ATTEMPTS))
+                | ((Event.status == "processing") if recover else False)
+            ),
         )
         .returning(Event.id, Event.attempts)
     )
@@ -50,7 +66,7 @@ def start_event(gmail_message_id: str) -> dict | None:
         return dict(row) if row is not None else None
 
 
-def finish_event(event_id: int, status: str, result: dict) -> None:
+def finish_event(event_id: int, status: str, result: dict[str, Any]) -> None:
     with _write_session() as session:
         session.execute(
             update(Event)
@@ -59,7 +75,7 @@ def finish_event(event_id: int, status: str, result: dict) -> None:
         )
 
 
-def get_event_state(gmail_message_id: str) -> dict | None:
+def get_event_state(gmail_message_id: str) -> dict[str, Any] | None:
     query = select(Event.status, Event.result, Event.attempts).where(
         Event.gmail_message_id == gmail_message_id
     )
@@ -68,7 +84,7 @@ def get_event_state(gmail_message_id: str) -> dict | None:
         return dict(row) if row is not None else None
 
 
-def stage_delivery(event_id: int, decision: dict) -> None:
+def stage_delivery(event_id: int, decision: dict[str, Any]) -> None:
     """Record the decision before the first Gmail send attempt."""
     with _write_session() as session:
         session.execute(
@@ -95,6 +111,15 @@ def upsert_ticket(gmail_thread_id: str, customer_email: str, subject: str) -> in
     )
     with _write_session() as session:
         return session.execute(upsert).scalar_one()
+
+
+def mark_ticket_human_owned(ticket_id: int) -> None:
+    with _write_session() as session:
+        session.execute(
+            update(Ticket)
+            .where(Ticket.id == ticket_id, Ticket.status != "escalated")
+            .values(status="escalated", updated_at=func.now())
+        )
 
 
 def update_ticket(
@@ -136,6 +161,19 @@ def list_sections() -> list[str]:
     query = select(KnowledgeBase.section).distinct().order_by(KnowledgeBase.section)
     with _sessions() as session:
         return list(session.scalars(query))
+
+
+def get_sections(sections: tuple[str, ...]) -> dict[str, list[dict[str, str]]]:
+    query = (
+        select(KnowledgeBase.section, KnowledgeBase.title, KnowledgeBase.content)
+        .where(KnowledgeBase.section.in_(sections))
+        .order_by(KnowledgeBase.id)
+    )
+    result: dict[str, list[dict[str, str]]] = {section: [] for section in sections}
+    with _sessions() as session:
+        for section, title, content in session.execute(query):
+            result[section].append({"title": title, "content": content})
+    return result
 
 
 def get_section(section: str) -> list[dict[str, str]]:

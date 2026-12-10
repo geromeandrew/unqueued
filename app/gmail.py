@@ -1,8 +1,10 @@
+from typing import Any
 import base64
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import parseaddr
 from hashlib import sha256
+from html.parser import HTMLParser
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -40,17 +42,24 @@ class Gmail:
         return ids
 
     def list_new_message_ids(self, max_results: int = 10) -> list[str]:
-        response = self.users.messages().list(
-            userId="me",
-            q=f"in:inbox -label:{PROCESSED_LABEL}",
-            maxResults=max_results,
-        ).execute()
-        return [message["id"] for message in response.get("messages", [])]
+        message_ids = []
+        page_token = None
+        while True:
+            response = self.users.messages().list(
+                userId="me",
+                q=f"in:inbox -label:{PROCESSED_LABEL}",
+                maxResults=max_results,
+                pageToken=page_token,
+            ).execute()
+            message_ids.extend(message["id"] for message in response.get("messages", []))
+            page_token = response.get("nextPageToken")
+            if not page_token:
+                return message_ids
 
-    def get_message(self, message_id: str) -> dict:
+    def get_message(self, message_id: str) -> dict[str, Any]:
         return self.users.messages().get(userId="me", id=message_id, format="full").execute()
 
-    def get_thread(self, thread_id: str) -> dict:
+    def get_thread(self, thread_id: str) -> dict[str, Any]:
         return self.users.threads().get(userId="me", id=thread_id, format="full").execute()
 
     def add_label(self, message_id: str, name: str) -> None:
@@ -58,11 +67,11 @@ class Gmail:
             userId="me", id=message_id, body={"addLabelIds": [self.label_ids[name]]}
         ).execute()
 
-    def is_escalated(self, thread: dict) -> bool:
+    def is_escalated(self, thread: dict[str, Any]) -> bool:
         label_id = self.label_ids[ESCALATED_LABEL]
         return any(label_id in m.get("labelIds", []) for m in thread["messages"])
 
-    def send_reply(self, message: dict, body: str, *, reply_id: str | None = None) -> dict:
+    def send_reply(self, message: dict[str, Any], body: str, *, reply_id: str | None = None) -> dict[str, Any]:
         headers = get_headers(message)
         subject = headers.get("subject", "")
         reply = EmailMessage()
@@ -80,25 +89,55 @@ class Gmail:
         ).execute()
 
 
-def get_headers(message: dict) -> dict[str, str]:
+def get_headers(message: dict[str, Any]) -> dict[str, str]:
     return {h["name"].lower(): h["value"] for h in message["payload"].get("headers", [])}
 
 
-def get_body(message: dict) -> str:
-    def find_text(part: dict) -> str:
+class EmailHTML(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "blockquote"}:
+            self.hidden += 1
+        elif not self.hidden and tag in {"br", "p", "div", "li"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "blockquote"}:
+            self.hidden = max(0, self.hidden - 1)
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def get_body(message: dict[str, Any]) -> str:
+    def find_text(part: dict[str, Any], mime_type: str) -> str:
         data = part.get("body", {}).get("data")
-        if part.get("mimeType") == "text/plain" and data:
+        if part.get("mimeType") == mime_type and data and not part.get("filename"):
             return base64.urlsafe_b64decode(data).decode("utf-8", errors="replace")
         for child in part.get("parts", []):
-            if text := find_text(child):
+            if text := find_text(child, mime_type):
                 return text
         return ""
 
-    return find_text(message["payload"]) or message.get("snippet", "")
+    payload = message["payload"]
+    if plain := find_text(payload, "text/plain"):
+        return plain
+    if html := find_text(payload, "text/html"):
+        parser = EmailHTML()
+        parser.feed(html)
+        parser.close()
+        if plain := "".join(parser.parts).strip():
+            return plain
+    return message.get("snippet", "")
 
 
-def has_attachments(message: dict) -> bool:
-    def walk(part: dict) -> bool:
+def has_attachments(message: dict[str, Any]) -> bool:
+    def walk(part: dict[str, Any]) -> bool:
         return bool(part.get("filename")) or any(walk(p) for p in part.get("parts", []))
 
     return walk(message["payload"])
@@ -115,7 +154,7 @@ def strip_quoted(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def format_history(messages: list[dict], own_address: str) -> str:
+def format_history(messages: list[dict[str, Any]], own_address: str) -> str:
     """Render prior messages without sending raw From headers to the model."""
     parts = []
     for message in messages:
@@ -131,7 +170,7 @@ def automatic_reply_id(message_id: str, own_address: str) -> str:
     return f"<unqueued.{digest}@{own_address.rsplit('@', 1)[-1]}>"
 
 
-def find_sent_reply(thread: dict, reply_id: str) -> dict | None:
+def find_sent_reply(thread: dict[str, Any], reply_id: str) -> dict[str, Any] | None:
     return next(
         (
             message for message in thread["messages"]
@@ -140,3 +179,26 @@ def find_sent_reply(thread: dict, reply_id: str) -> dict | None:
         ),
         None,
     )
+
+
+def customer_thread_context(thread: dict[str, Any], message_id: str, own_address: str) -> tuple[str, bool]:
+    from app.guards import skip_reason
+
+    messages = thread["messages"]
+    for index, item in enumerate(messages):
+        if item.get("id") == message_id:
+            break
+    else:
+        raise RuntimeError("Current message is missing from its Gmail thread")
+
+    def from_customer_or_support(item: dict[str, Any]) -> bool:
+        reason = skip_reason(item, get_headers(item), own_address)
+        return reason is None or reason in {"sent by us", "from our own address"}
+
+    history = format_history(
+        [item for item in messages[:index] if from_customer_or_support(item)], own_address
+    )
+    newer = any(
+        skip_reason(item, get_headers(item), own_address) is None for item in messages[index + 1:]
+    )
+    return history, newer

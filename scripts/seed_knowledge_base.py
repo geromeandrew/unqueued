@@ -15,6 +15,7 @@ def parse(path: Path) -> list[tuple[str, str, str]]:
 
 def main() -> None:
     from app import db
+    from app.ai.knowledge import POLICY_SECTIONS, approved_entry
 
     paths = sorted(KNOWLEDGE_BASE_DIR.glob("*.md"))
     if not paths:
@@ -24,6 +25,11 @@ def main() -> None:
     for section, entries in sections:
         if not entries or any(not title or not content for _, title, content in entries):
             raise ValueError(f"Empty knowledge-base section or entry: {section}")
+    if not set(POLICY_SECTIONS) <= {section for section, _ in sections}:
+        raise ValueError("Missing required policy sections")
+    for _, entries in sections:
+        for entry in entries:
+            approved_entry(*entry)
     db.replace_knowledge_base(
         [entry for _, entries in sections for entry in entries],
         retired_sections=RETIRED_SECTIONS,

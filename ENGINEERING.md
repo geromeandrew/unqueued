@@ -6,7 +6,7 @@ This guide explains how to run, trace, operate and change Unqueued. It combines 
 
 Unqueued is a long-running polling worker. `app.poller` owns the loop, `app.pipeline` coordinates processing and delivery for a message, and `app.ai.graph` makes a decision. Gmail and PostgreSQL are external systems, while OpenAI supplies structured classifications and drafts. Python controls routing, validation, delivery and handoff. The FastAPI application in `app.main` only exposes `/health`; the worker does not depend on it.
 
-A Gmail thread identifies a ticket; an inbound Gmail message identifies an event. PostgreSQL claims each event so concurrent workers cannot process the same message at once. Gmail and PostgreSQL do not share a transaction: a staged decision and stable outgoing Message-ID support recovery after an uncertain send. An unconfirmed delivery is handed off rather than automatically sent a second time. Claims have no lease, so a hard worker stop can leave an event in `processing` and require investigation.
+A Gmail thread identifies a ticket; an inbound Gmail message identifies an event. PostgreSQL claims each event so concurrent workers cannot process the same message at once. Gmail and PostgreSQL do not share a transaction: a staged decision and stable outgoing Message-ID support recovery after an uncertain send. An unconfirmed delivery is handed off rather than automatically sent a second time. A PostgreSQL session lock releases when the worker disconnects, allowing the next poll to reclaim an event left in `processing`. Upgrade all workers together so they use the same lock.
 
 ## Configuration and operations
 
@@ -385,7 +385,7 @@ For “The neck on my AZES40 is cracked,” the classifier flags damage. The pol
 
 The staged decision lives at `events.result.pending_delivery`. The reply’s RFC `Message-ID` is derived from the inbound Gmail ID and the support address domain. Gmail supplies a separate outbound Gmail ID, which Unqueued uses to store the outgoing message. On retry, `Decision.model_validate(pending)` reconstructs the staged decision. After a send or post-send failure, a retry looks for that reply’s stable RFC Message-ID among sent messages in the thread. A match lets it finish recording delivery using the prior decision. An absent match creates a `delivery-unconfirmed` handoff and the colleague checks the mailbox before acting. The retry does not send again. The completed event retains action, section, reason, proposal and approved evidence IDs, while message bodies live in `messages`. If the final `ai-processed` label fails after the event is committed, the next poll can apply the label without rerunning the graph.
 
-Provider failures that prevent a usable classifier or writer result route to a human. Database and Gmail exceptions follow the poller’s existing retry policy of up to three processing attempts. A hard worker stop can leave an event in `processing` because the existing claim has no lease. With the poller stopped, an operator can inspect the Gmail thread and staged decision before recovering that event.
+Provider failures that prevent a usable classifier or writer result route to a human. Database and Gmail exceptions follow the poller’s existing retry policy of up to three processing attempts. A later poll can recover an event left in `processing` after the worker?s PostgreSQL session closes. If delivery was staged, the worker checks Gmail before deciding whether to record the send or hand off the thread.
 
 ## 5. Run and inspect it
 

@@ -1,3 +1,4 @@
+from typing import Any
 import logging
 from email.utils import parseaddr
 
@@ -5,24 +6,30 @@ from app import db
 from app.ai.graph import decide
 from app.ai.schemas import Decision, SupportRequest
 from app.gmail import (
-    ESCALATED_LABEL,
     PROCESSED_LABEL,
     Gmail,
     automatic_reply_id,
     find_sent_reply,
-    format_history,
+    customer_thread_context,
     get_body,
     get_headers,
     has_attachments,
     strip_quoted,
 )
 from app.guards import skip_reason
+from app.handoff import reconcile_human_ownership, record_handoff
 
 logger = logging.getLogger(__name__)
 
 
 def handle_message(gmail: Gmail, message_id: str) -> None:
-    event = db.start_event(message_id)
+    with db.delivery_lock(message_id) as acquired:
+        if acquired:
+            _handle_claimed_message(gmail, message_id)
+
+
+def _handle_claimed_message(gmail: Gmail, message_id: str) -> None:
+    event = db.start_event(message_id, recover=True)
     if event is None:
         existing = db.get_event_state(message_id)
         if existing and (
@@ -52,8 +59,8 @@ def handle_message(gmail: Gmail, message_id: str) -> None:
 
 
 def process(
-    gmail: Gmail, message_id: str, *, event_id: int, pending: dict | None
-) -> tuple[str, dict]:
+    gmail: Gmail, message_id: str, *, event_id: int, pending: dict[str, Any] | None
+) -> tuple[str, dict[str, Any]]:
     message = gmail.get_message(message_id)
     headers = get_headers(message)
 
@@ -73,29 +80,25 @@ def process(
         decision = Decision.model_validate(pending)
         sent = find_sent_reply(thread, reply_id)
     else:
-        if gmail.is_escalated(thread):
+        if reconcile_human_ownership(gmail, thread, ticket_id):
             return "skipped", {"reason": "thread-is-escalated"}
 
-        prior_messages = []
-        for item in thread["messages"]:
-            if item.get("id") == message_id:
-                break
-            prior_messages.append(item)
-        else:
-            raise RuntimeError("Current message is missing from its Gmail thread")
-
-        if any(
-            skip_reason(item, get_headers(item), gmail.address) is None
-            for item in thread["messages"][len(prior_messages) + 1:]
-        ):
+        history, newer = customer_thread_context(thread, message_id, gmail.address)
+        if newer and not has_attachments(message):
             return "skipped", {"reason": "newer-customer-message"}
 
         decision = decide(SupportRequest(
             subject=headers.get("subject", ""),
             latest_message=strip_quoted(body),
-            history=format_history(prior_messages, gmail.address),
+            history=history,
             has_attachments=has_attachments(message),
         ))
+        latest_thread = gmail.get_thread(message["threadId"])
+        if reconcile_human_ownership(gmail, latest_thread, ticket_id):
+            return "skipped", {"reason": "thread-is-escalated"}
+        _, newer = customer_thread_context(latest_thread, message_id, gmail.address)
+        if newer and decision.action != "escalate":
+            return "skipped", {"reason": "newer-customer-message"}
         db.stage_delivery(event_id, decision.model_dump(mode="json"))
         sent = gmail.send_reply(message, decision.reply, reply_id=reply_id)
 
@@ -106,8 +109,7 @@ def process(
         # Gmail may have accepted the original send. Let a colleague check before replying.
         result.update(action="escalate", reason="delivery-unconfirmed")
     if result["action"] == "escalate":
-        db.update_ticket(ticket_id, "escalated", decision.section, decision.proposed_action)
-        gmail.add_label(message_id, ESCALATED_LABEL)
+        record_handoff(gmail, message_id, ticket_id, decision)
     else:
         db.update_ticket(ticket_id, "answered", decision.section)
     return "processed", result

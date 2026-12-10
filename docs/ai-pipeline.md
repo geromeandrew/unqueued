@@ -201,7 +201,7 @@ For “The neck on my AZES40 is cracked,” the classifier flags damage. The pol
 
 The staged decision lives at `events.result.pending_delivery`. The reply’s RFC `Message-ID` is derived from the inbound Gmail ID and the support address domain. Gmail supplies a separate outbound Gmail ID, which Unqueued uses to store the outgoing message. On retry, `Decision.model_validate(pending)` reconstructs the staged decision. After a send or post-send failure, a retry looks for that reply’s stable RFC Message-ID among sent messages in the thread. A match lets it finish recording delivery using the prior decision. An absent match creates a `delivery-unconfirmed` handoff and the colleague checks the mailbox before acting. The retry does not send again. The completed event retains action, section, reason, proposal and approved evidence IDs, while message bodies live in `messages`. If the final `ai-processed` label fails after the event is committed, the next poll can apply the label without rerunning the graph.
 
-Provider failures that prevent a usable classifier or writer result route to a human. Database and Gmail exceptions follow the poller’s existing retry policy of up to three processing attempts. A hard worker stop can leave an event in `processing` because the existing claim has no lease. With the poller stopped, an operator can inspect the Gmail thread and staged decision before recovering that event.
+Provider failures that prevent a usable classifier or writer result route to a human. Database and Gmail exceptions follow the poller’s existing retry policy of up to three processing attempts. A later poll can recover an event left in `processing` after the worker?s PostgreSQL session closes. If delivery was staged, the worker checks Gmail before deciding whether to record the send or hand off the thread.
 
 ## 5. Run and inspect it
 
@@ -272,7 +272,7 @@ Use the project configuration from section 5 with a seeded development database 
 uv run python -m evals.run_evals
 ```
 
-[The golden set](../evals/golden_emails.py) contains 18 synthetic support emails with an expected section and action. Pydantic Evals runs them with up to four in flight and reports both checks per email and their averages. Inspect failures and mismatches in the report, then consider any remaining failures before deploying.
+[The golden set](../evals/golden_emails.py) contains synthetic emails with expected routing, decision reasons for replies and selected Handoffs, plus evidence and text expectations for selected cases. The runner uses the approved Markdown snapshot from the checkout and calls the configured model. Responses to factual questions go through deterministic approval checks and a model review of the cited evidence. Inspect failures and mismatches in the report, then consider any remaining failures before deploying.
 
 A clarification and a grounded answer both have action `reply`. Read the reason and generated reply to distinguish them and review facts, language, and source links. For handoff cases, also check the reason so a provider error does not get mistaken for the intended policy decision.
 

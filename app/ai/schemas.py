@@ -46,6 +46,10 @@ class ReplyDraft(Contract):
     )
 
 
+class ReplyReview(Contract):
+    supported: bool = Field(description="Every material claim is supported and complies with Handoff rules.")
+
+
 class Decision(Contract):
     action: Action
     section: StoredSection

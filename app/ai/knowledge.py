@@ -16,38 +16,49 @@ class KnowledgeEntry:
     source: str | None = None
 
 
+class KnowledgeError(ValueError):
+    """The published knowledge cannot support this decision."""
+
+
+def approved_entry(section: str, title: str, content: str) -> KnowledgeEntry:
+    if not title.strip() or not content.strip():
+        raise KnowledgeError("invalid-knowledge")
+    source = None
+    if section not in POLICY_SECTIONS:
+        content, separator, source = content.rpartition("\nSource: ")
+        if not separator or not content.strip() or not source.startswith(SOURCE_PREFIXES) or any(
+            char.isspace() for char in source
+        ):
+            raise KnowledgeError("invalid-knowledge")
+    return KnowledgeEntry(section, f"{section}/{title}", content, source)
+
+
 def retrieve(
-    classification: Classification, get_section: Callable[[str], list[dict[str, str]]]
+    classification: Classification,
+    get_section: Callable[[str], list[dict[str, str]]],
+    *, get_sections: Callable[[tuple[str, ...]], dict[str, list[dict[str, str]]]] | None = None,
 ) -> list[KnowledgeEntry]:
     """Load the shop policies and the catalog or care facts needed for the reply."""
     section = classification.section
     sections = (*POLICY_SECTIONS, section)
     if section == "guitar-care" and classification.model_codes:
         sections += ("guitar-catalog",)
-    requested = {code.strip().upper() for code in classification.model_codes}
+    requested = {code.strip().upper() for code in classification.model_codes if code.strip()}
+    snapshot = get_sections(sections) if get_sections else {name: get_section(name) for name in sections}
     entries = []
     size = 0
     for name in sections:
-        rows = [row for row in get_section(name) if row["title"].strip() and row["content"].strip()]
-        if name == "guitar-catalog" and requested:
-            matches = [row for row in rows if row["title"].upper() in requested]
-            if len(matches) == len(requested):
-                rows = matches
+        rows = snapshot.get(name, [])
         if not rows:
-            return []
+            raise KnowledgeError("knowledge-unavailable")
+        if name == "guitar-catalog" and requested:
+            rows = [row for row in rows if row["title"].upper() in requested]
+            if {row["title"].upper() for row in rows} != requested:
+                raise KnowledgeError("unknown-model-code")
         for row in rows:
-            evidence_id = f"{name}/{row['title']}"
-            content = row["content"]
-            source = None
-            if name not in POLICY_SECTIONS:
-                content, separator, url = content.rpartition("\nSource: ")
-                if not separator or not url.startswith(SOURCE_PREFIXES) or any(
-                    char.isspace() for char in url
-                ):
-                    return []
-                source = url
-            size += len(evidence_id) + len(content) + len(source or "")
+            entry = approved_entry(name, row["title"], row["content"])
+            size += len(entry.evidence_id) + len(entry.content) + len(entry.source or "")
             if size > MAX_KNOWLEDGE_CHARS:
-                return []
-            entries.append(KnowledgeEntry(name, evidence_id, content, source))
+                raise KnowledgeError("knowledge-too-large")
+            entries.append(entry)
     return entries

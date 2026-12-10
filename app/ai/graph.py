@@ -1,13 +1,16 @@
 from collections.abc import Callable
 from functools import cache
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, cast
 
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, START, StateGraph  # pyright: ignore[reportMissingTypeStubs]
+from langgraph.graph.state import CompiledStateGraph  # pyright: ignore[reportMissingTypeStubs]
 
-from app.ai.knowledge import KnowledgeEntry, retrieve
+from app.ai.knowledge import KnowledgeEntry, KnowledgeError, retrieve
 from app.ai.openai_models import ModelResponseError, OpenAIModels
+from app.ai.approval import supported_catalog_reply
 from app.ai.rules import SIGN_OFF, acknowledgement, valid_reply
 from app.ai.schemas import Classification, Decision, ReplyDraft, SupportRequest
+from app.handoff import customer_message_handoff
 
 MAX_LATEST_MESSAGE_CHARS = 8_000
 MAX_SUBJECT_CHARS = 500
@@ -23,13 +26,26 @@ class SupportState(TypedDict):
     decision: NotRequired[Decision]
 
 
+class StateUpdate(TypedDict, total=False):
+    classification: Classification
+    entries: list[KnowledgeEntry]
+    draft: ReplyDraft
+    escalation_reason: str
+    decision: Decision
+
+
 def build_graph(
     classify: Callable[[SupportRequest], Classification],
     draft: Callable[[SupportRequest, Classification, list[KnowledgeEntry]], ReplyDraft],
     get_section: Callable[[str], list[dict[str, str]]],
+    *,
+    get_sections: Callable[[tuple[str, ...]], dict[str, list[dict[str, str]]]] | None = None,
+    review: Callable[[SupportRequest, str, list[KnowledgeEntry]], bool] | None = None,
 ):
-    def classify_email(state: SupportState) -> dict:
+    def classify_email(state: SupportState) -> StateUpdate:
         request = state["request"]
+        if reason := customer_message_handoff(request.has_attachments):
+            return {"escalation_reason": reason}
         if not request.latest_message.strip():
             return {"escalation_reason": "empty-message"}
         if (
@@ -43,24 +59,30 @@ def build_graph(
         except ModelResponseError:
             return {"escalation_reason": "classifier-unavailable"}
 
-        updates = {"classification": classification}
-        if request.has_attachments:
-            updates["escalation_reason"] = "attachments"
-        elif classification.escalation_rule:
+        updates: StateUpdate = {"classification": classification}
+        if classification.escalation_rule:
             updates["escalation_reason"] = classification.escalation_rule
         elif classification.section == "other":
             updates["escalation_reason"] = "out-of-scope"
         return updates
 
-    def retrieve_knowledge(state: SupportState) -> dict:
-        entries = retrieve(state["classification"], get_section)
-        if not entries:
-            return {"escalation_reason": "knowledge-unavailable"}
+    def retrieve_knowledge(state: SupportState) -> StateUpdate:
+        classification = state.get("classification")
+        if classification is None:
+            raise ValueError("Classification is required before knowledge retrieval")
+        try:
+            entries = retrieve(classification, get_section, get_sections=get_sections)
+        except KnowledgeError as error:
+            return {"escalation_reason": str(error)}
         return {"entries": entries}
 
-    def draft_reply(state: SupportState) -> dict:
+    def draft_reply(state: SupportState) -> StateUpdate:
+        classification = state.get("classification")
+        entries = state.get("entries")
+        if classification is None or entries is None:
+            raise ValueError("Classification and knowledge are required before drafting")
         try:
-            return {"draft": draft(state["request"], state["classification"], state["entries"])}
+            return {"draft": draft(state["request"], classification, entries)}
         except ModelResponseError:
             return {"escalation_reason": "drafter-unavailable"}
 
@@ -70,20 +92,27 @@ def build_graph(
     def after_retrieve(state: SupportState) -> Literal["draft", "decide"]:
         return "decide" if "escalation_reason" in state else "draft"
 
+    def make_decision(state: SupportState) -> StateUpdate:
+        return {"decision": decide_reply(state, review=review)}
+
     builder = StateGraph(SupportState)
-    builder.add_node("classify", classify_email)
-    builder.add_node("retrieve", retrieve_knowledge)
-    builder.add_node("draft", draft_reply)
-    builder.add_node("decide", lambda state: {"decision": decide_reply(state)})
-    builder.add_edge(START, "classify")
-    builder.add_conditional_edges("classify", after_classify)
-    builder.add_conditional_edges("retrieve", after_retrieve)
-    builder.add_edge("draft", "decide")
-    builder.add_edge("decide", END)
-    return builder.compile()
+    _ = builder.add_node("classify", classify_email)  # pyright: ignore[reportUnknownMemberType]
+    _ = builder.add_node("retrieve", retrieve_knowledge)  # pyright: ignore[reportUnknownMemberType]
+    _ = builder.add_node("draft", draft_reply)  # pyright: ignore[reportUnknownMemberType]
+    _ = builder.add_node("decide", make_decision)  # pyright: ignore[reportUnknownMemberType]
+    _ = builder.add_edge(START, "classify")
+    _ = builder.add_conditional_edges("classify", after_classify)
+    _ = builder.add_conditional_edges("retrieve", after_retrieve)
+    _ = builder.add_edge("draft", "decide")
+    _ = builder.add_edge("decide", END)
+    return builder.compile()  # pyright: ignore[reportUnknownMemberType]
 
 
-def decide_reply(state: SupportState) -> Decision:
+def decide_reply(
+    state: SupportState,
+    *,
+    review: Callable[[SupportRequest, str, list[KnowledgeEntry]], bool] | None = None,
+) -> Decision:
     classification = state.get("classification")
     section = classification.section if classification else "other"
     language = classification.language if classification else "en"
@@ -97,7 +126,9 @@ def decide_reply(state: SupportState) -> Decision:
     if reason := state.get("escalation_reason"):
         return escalate(reason)
 
-    draft = state["draft"]
+    draft = state.get("draft")
+    if draft is None or classification is None:
+        raise ValueError("Classification and draft are required for a reply decision")
     if draft.action == "escalate":
         return escalate("draft-escalation")
     if draft.promises_an_action:
@@ -116,10 +147,23 @@ def decide_reply(state: SupportState) -> Decision:
     if not draft.enough_information:
         return escalate("insufficient-knowledge")
 
-    evidence = {entry.evidence_id: entry.source for entry in state["entries"] if entry.source}
+    entries = state.get("entries")
+    if entries is None:
+        raise ValueError("Knowledge is required for a factual reply")
+    evidence = {entry.evidence_id: entry.source for entry in entries if entry.source}
     cited_ids = sorted(set(draft.evidence_ids))
     if not cited_ids or not set(cited_ids) <= evidence.keys():
         return escalate("invalid-evidence")
+    if not supported_catalog_reply(body, classification.model_codes, entries, cited_ids):
+        return escalate("unsupported-catalog-claim")
+    if review is not None:
+        cited_entries = [entry for entry in entries if entry.evidence_id in cited_ids]
+        try:
+            supported = review(state["request"], body, cited_entries)
+        except ModelResponseError:
+            return escalate("reviewer-unavailable")
+        if not supported:
+            return escalate("unsupported-reply")
     links = "\n".join(dict.fromkeys(evidence[evidence_id] for evidence_id in cited_ids))
     reply = f"{body}\n\n{links}\n\n{SIGN_OFF}"
     if not valid_reply(reply, language):
@@ -144,13 +188,26 @@ def get_pipeline():
 
         return db.get_section(section)
 
+    def get_sections(sections: tuple[str, ...]) -> dict[str, list[dict[str, str]]]:
+        from app import db
+
+        return db.get_sections(sections)
+
     return build_graph(
         lambda request: get_models().classify(request),
         lambda request, classification, entries: get_models().draft(request, classification, entries),
         get_section,
+        get_sections=get_sections,
+        review=lambda request, body, entries: get_models().review(request, body, entries),
     )
 
 
-def decide(request: SupportRequest) -> Decision:
+def decide(
+    request: SupportRequest,
+    *,
+    pipeline: CompiledStateGraph[SupportState, None, SupportState, SupportState] | None = None,
+) -> Decision:
     bounded = request.model_copy(update={"history": request.history[-MAX_HISTORY_CHARS:]})
-    return get_pipeline().invoke({"request": bounded})["decision"]
+    graph = get_pipeline() if pipeline is None else pipeline
+    result = graph.invoke({"request": bounded})  # pyright: ignore[reportUnknownMemberType]
+    return cast(Decision, result["decision"])
