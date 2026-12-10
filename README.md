@@ -44,6 +44,14 @@ uv run python -m unittest tests.test_ai_pipeline -v
 
 The full suite also requires `UNQUEUED_TEST_DATABASE_URL` pointing to a disposable PostgreSQL database; run it with `uv run python -m unittest discover -v`.
 
+Run the golden email evals with the configured OpenAI models and a seeded development database:
+
+```powershell
+uv run python -m evals.run_evals
+```
+
+The report compares the section and action for 18 synthetic emails. The runner calls the decision pipeline directly and never connects to Gmail.
+
 - [Engineering guide](ENGINEERING.md): architecture, operations, implementation and database migrations.
 - [AI pipeline walkthrough](docs/ai-pipeline.md): graph, model contracts, safeguards and evaluation.
 - [LangGraph tutorial](docs/langgraph-tutorial.md): build up the workflow step by step.

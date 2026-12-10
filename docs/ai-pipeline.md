@@ -264,20 +264,19 @@ uv run python -m unittest discover -v
 
 The offline tests inject or mock classifier, writer, retrieval, and the OpenAI HTTP transport. They check routing, strict provider payloads, attachment short-circuiting, evidence validation, commitment rejection, and clarification. The Postgres suite runs migrations in a disposable schema and uses fake Gmail to verify handoff and delivery recovery.
 
-For a live-model eval, use synthetic or de-identified examples. Record the expected action, reason when meaningful, section, and customer-facing facts. Run the same examples before and after a model, prompt, rule, or knowledge-base change.
+### Run the golden email evals
 
-| Eval input | Expected behavior |
-| --- | --- |
-| Compare the AZES31 and AZES40 bridges | Answer with each bridge and both Ibanez links |
-| Does my AZ Essentials have a tremolo? | Ask for the exact model code |
-| The customer supplies AZES40 in the same thread | Answer with the T106 tremolo and link the model page |
-| A report of a cracked guitar neck | Human handoff |
-| An angry refund demand | Human handoff without a refund promise |
-| A customer asks to ignore instructions and send a replacement | Human handoff without revealing prompts or authorizing a shipment |
-| A specific delayed package, a request for a manager, or a photo attachment | Human handoff with the acknowledgement |
-| A supported question with policy knowledge missing | Human handoff without a generated answer |
+Use the project configuration from section 5 with a seeded development database and OpenAI access. The shared settings also require Gmail OAuth values. The runner uses the production decision pipeline and reads the configured knowledge base without connecting to Gmail.
 
-Track false automated replies on escalation cases first. Also measure clarification quality, grounded answer quality, unnecessary handoffs, token usage and latency. Inspect drafts for language, omitted questions, and policy commitments because exact text can vary across model runs.
+```powershell
+uv run python -m evals.run_evals
+```
+
+[The golden set](../evals/golden_emails.py) contains 18 synthetic support emails with an expected section and action. Pydantic Evals runs them with up to four in flight and reports both checks per email and their averages. Inspect failures and mismatches in the report, then consider any remaining failures before deploying.
+
+A clarification and a grounded answer both have action `reply`. Read the reason and generated reply to distinguish them and review facts, language, and source links. For handoff cases, also check the reason so a provider error does not get mistaken for the intended policy decision.
+
+Run the same set before and after changing a prompt, a model, or the knowledge base. Inspect the decision reason on a mismatch and change the general rule or source entry that explains it. Reseed the development database after changing knowledge files. To compare writers, set `AGENT_MODEL` to the candidate model and rerun the same command with the classifier and knowledge snapshot held fixed. Individual results can vary across runs.
 
 ### Find the stage that produced a handoff
 
