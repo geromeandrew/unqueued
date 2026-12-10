@@ -33,7 +33,10 @@ class Classification(Contract):
     escalation_rule: EscalationRule | None = Field(
         description="The first applicable always-escalate rule, or null."
     )
-    model_codes: list[str] = Field(description="Exact models needed to look up all requested facts, or an empty list for broad questions.")
+    model_codes: list[str] = Field(
+        description="Exact model codes or catalog family names needed to look up the requested facts."
+        " Use an empty list for questions without a named model or family."
+    )
 
 
 class ReplyDraft(Contract):

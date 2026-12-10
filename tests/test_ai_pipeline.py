@@ -171,6 +171,36 @@ class ReplyWorkflowTests(unittest.TestCase):
         self.assertEqual(self.run_graph().reason, "unknown-model-code")
         self.draft.assert_not_called()
 
+    def test_az_essentials_alias_can_ask_for_the_specific_model(self):
+        self.classify.return_value = Classification(
+            section="guitar-catalog", language="en", escalation_rule=None,
+            model_codes=["AZ Essentials"],
+        )
+        self.draft.return_value = ReplyDraft(
+            action="clarify", reply="Which AZ Essentials model do you have?",
+            enough_information=False, promises_an_action=False, evidence_ids=[],
+        )
+        result = self.run_graph("Does my AZ Essentials have a tremolo?")
+        self.assertEqual((result.action, result.reason), ("reply", "clarification"))
+
+    def test_family_name_is_not_rejected_as_an_unknown_model(self):
+        self.classify.return_value = Classification(
+            section="guitar-catalog", language="en", escalation_rule=None, model_codes=["AZES"],
+        )
+        self.draft.return_value = ReplyDraft(
+            action="reply", reply="The AZES40L comes in Purist Blue.",
+            enough_information=True, promises_an_action=False,
+            evidence_ids=["guitar-catalog/AZES40L"],
+        )
+        result = self.run_graph("What colors are available for Ibanez AZES guitars?")
+        self.assertEqual((result.action, result.reason), ("reply", "grounded-reply"))
+        self.assertTrue(result.reply.endswith(SIGN_OFF))
+        catalog = [e for e in self.draft.call_args.args[2] if e.section == "guitar-catalog"]
+        self.assertEqual(
+            [e.evidence_id for e in catalog],
+            [f"guitar-catalog/{model}" for model in ("AZES31", "AZES40", "AZES40B", "AZES40L")],
+        )
+
     def test_model_review_can_reject_a_draft_with_valid_citations(self):
         review = Mock(return_value=False)
         self.graph = build_graph(self.classify, self.draft, self.get_section, review=review)
