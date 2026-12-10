@@ -1,12 +1,15 @@
 import json
+from typing import Any
 import unittest
 from functools import partial
 from unittest.mock import Mock, patch
 
+from pydantic import SecretStr
+
 import httpx
 from langchain_openai import ChatOpenAI
 
-from app.ai.graph import build_graph
+from app.ai.graph import build_graph, decide
 from app.ai.openai_models import ModelResponseError, OpenAIModels
 from app.ai.rules import SIGN_OFF
 from app.ai.schemas import Classification, ReplyDraft, SupportRequest
@@ -24,6 +27,11 @@ def lookup(section):
 
 
 class ReplyWorkflowTests(unittest.TestCase):
+    classify: Mock  # pyright: ignore[reportUninitializedInstanceVariable]
+    get_section: Mock  # pyright: ignore[reportUninitializedInstanceVariable]
+    draft: Mock  # pyright: ignore[reportUninitializedInstanceVariable]
+    graph: Any  # pyright: ignore[reportUninitializedInstanceVariable]
+
     def setUp(self):
         self.classify = Mock(return_value=Classification(
             section="guitar-catalog", language="en", escalation_rule=None,
@@ -40,7 +48,7 @@ class ReplyWorkflowTests(unittest.TestCase):
 
     def run_graph(self, latest_message="Compare the AZES31 and AZES40 bridges.", **request_updates):
         request = SupportRequest(latest_message=latest_message, **request_updates)
-        return self.graph.invoke({"request": request})["decision"]
+        return decide(request, pipeline=self.graph)
 
     def test_grounded_reply_retrieves_topic_and_both_policies(self):
         result = self.run_graph()
@@ -104,11 +112,12 @@ class ReplyWorkflowTests(unittest.TestCase):
         self.assertEqual((result.action, result.reason), ("reply", "clarification"))
         self.assertEqual(result.evidence_ids, [])
 
-    def test_attachments_bypass_retrieval_and_use_localized_template(self):
+    def test_attachments_bypass_models_and_use_default_template(self):
         self.classify.return_value = self.classify.return_value.model_copy(update={"language": "es"})
         result = self.run_graph(has_attachments=True)
         self.assertEqual(result.reason, "attachments")
-        self.assertTrue(result.reply.startswith("Hola"))
+        self.assertTrue(result.reply.startswith("Hi"))
+        self.classify.assert_not_called()
         self.get_section.assert_not_called()
         self.draft.assert_not_called()
 
@@ -144,6 +153,35 @@ class ReplyWorkflowTests(unittest.TestCase):
                 self.draft.return_value = base.model_copy(update=updates)
                 self.assertEqual(self.run_graph().reason, reason)
 
+    def test_swapped_bridge_facts_and_missing_comparison_source_are_rejected(self):
+        original = self.draft.return_value
+        self.draft.return_value = original.model_copy(update={
+            "reply": f"The AZES31 has a tremolo. The AZES40 has a fixed bridge.\n\n{SIGN_OFF}",
+        })
+        self.assertEqual(self.run_graph().reason, "unsupported-catalog-claim")
+        self.draft.return_value = original.model_copy(update={
+            "evidence_ids": ["guitar-catalog/AZES31"],
+        })
+        self.assertEqual(self.run_graph().reason, "unsupported-catalog-claim")
+
+    def test_unknown_exact_code_does_not_expand_catalog(self):
+        self.classify.return_value = self.classify.return_value.model_copy(update={
+            "model_codes": ["AZES31", "AZES999"],
+        })
+        self.assertEqual(self.run_graph().reason, "unknown-model-code")
+        self.draft.assert_not_called()
+
+    def test_model_review_can_reject_a_draft_with_valid_citations(self):
+        review = Mock(return_value=False)
+        self.graph = build_graph(self.classify, self.draft, self.get_section, review=review)
+        self.assertEqual(self.run_graph().reason, "unsupported-reply")
+        self.assertEqual(
+            [entry.evidence_id for entry in review.call_args.args[2]],
+            ["guitar-catalog/AZES31", "guitar-catalog/AZES40"],
+        )
+        review.side_effect = ModelResponseError
+        self.assertEqual(self.run_graph().reason, "reviewer-unavailable")
+
     def test_writer_unavailable_escalates(self):
         self.draft.side_effect = ModelResponseError
         self.assertEqual(self.run_graph().reason, "drafter-unavailable")
@@ -178,7 +216,7 @@ class OpenAIContractTests(unittest.TestCase):
             })
 
         with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-            adapter = partial(ChatOpenAI, api_key="fake-for-local-test", http_client=client)
+            adapter = partial(ChatOpenAI, api_key=SecretStr("fake-for-local-test"), http_client=client)
             with patch("app.ai.openai_models.ChatOpenAI", adapter):
                 models = OpenAIModels("openai:gpt-4.1-mini", "openai:gpt-4.1")
                 graph = build_graph(

@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
 from uuid import uuid4
+from typing import Any, cast
 
 import psycopg
 from alembic import command
@@ -68,9 +69,11 @@ def drop_schema(database_url, schema):
         connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
-def fetch_row(query, *params):
-    with psycopg.connect(test_dsn, row_factory=dict_row) as connection:
-        return connection.execute(query, params).fetchone()
+def fetch_row(query, *params) -> dict[str, Any]:
+    with psycopg.connect(test_dsn) as connection:
+        with connection.cursor(row_factory=dict_row) as cursor:
+            row = cursor.execute(query, params).fetchone()
+            return cast(dict[str, Any], row)
 
 
 class EventPersistenceTests(unittest.TestCase):
@@ -78,24 +81,27 @@ class EventPersistenceTests(unittest.TestCase):
         for prior_failure in (False, True):
             with self.subTest(prior_failure=prior_failure):
                 message_id = uuid4().hex
+                initial = None
                 if prior_failure:
                     initial = db.start_event(message_id)
+                    assert initial is not None
                     db.fail_event(initial["id"], "failure before retry")
 
                 barrier = Barrier(6)
 
-                def claim():
+                def claim_event():
                     barrier.wait(timeout=10)
                     return db.start_event(message_id)
 
                 with ThreadPoolExecutor(max_workers=6) as executor:
-                    claims = list(executor.map(lambda _: claim(), range(6)))
+                    claims = list(executor.map(lambda _: claim_event(), range(6)))
 
                 winners = [claim for claim in claims if claim is not None]
                 self.assertEqual(len(winners), 1)
                 claim = winners[0]
                 self.assertEqual(claim["attempts"], 2 if prior_failure else 1)
                 if prior_failure:
+                    assert initial is not None
                     self.assertEqual(claim["id"], initial["id"])
                 self.assertEqual(
                     fetch_row(
@@ -107,7 +113,9 @@ class EventPersistenceTests(unittest.TestCase):
 
     def test_completion_and_failure_preserve_event_fields(self):
         message_id = uuid4().hex
-        event_id = db.start_event(message_id)["id"]
+        claim = db.start_event(message_id)
+        assert claim is not None
+        event_id = claim["id"]
         result = {"values": ["héllo", {"number": 4, "empty": None}]}
         db.fail_event(event_id, "first error")
         db.finish_event(event_id, "skipped", result)
@@ -205,7 +213,7 @@ class FakeGmail:
         self.calls = []
         self.events_at_label = []
         self.messages_at_label = []
-        self.message = {
+        self.message: dict[str, Any] = {
             "threadId": thread_id,
             "payload": {
                 "headers": [
@@ -273,6 +281,7 @@ class GmailHandlerTests(unittest.TestCase):
         self.assertNotIn("OLD", {row["title"] for row in db.get_section("guitar-catalog")})
 
         models = Mock()
+        models.review.return_value = True
         models.classify.side_effect = [
             Classification(section="guitar-catalog", language="en", escalation_rule=None, model_codes=[]),
             Classification(section="guitar-catalog", language="en", escalation_rule=None, model_codes=["AZES40"]),
@@ -289,16 +298,17 @@ class GmailHandlerTests(unittest.TestCase):
         gmail = FakeGmail(thread_id, "Does my AZ Essentials have a tremolo?")
         damaged = FakeGmail(uuid4().hex, "The neck on my AZES40 is cracked.")
         with patch("app.ai.graph.get_models", return_value=models):
-            handle_message(gmail, first_id)
+            handle_message(cast(Any, gmail), first_id)
             gmail.message = {**gmail.message, "id": followup_id, "snippet": "The model is AZES40."}
             gmail.thread_messages.append(gmail.message)
-            handle_message(gmail, followup_id)
-            handle_message(damaged, handoff_id)
+            handle_message(cast(Any, gmail), followup_id)
+            handle_message(cast(Any, damaged), handoff_id)
 
         for message_id, reason in (
             (first_id, "clarification"), (followup_id, "grounded-reply"), (handoff_id, "damage"),
         ):
             event = db.get_event_state(message_id)
+            assert event is not None
             self.assertEqual(event["status"], "processed")
             self.assertEqual(event["result"]["reason"], reason)
         self.assertIn("exact model code?", models.classify.call_args_list[1].args[0].history)
@@ -320,10 +330,10 @@ class GmailHandlerTests(unittest.TestCase):
         gmail = FakeGmail(thread_id, "Please help")
 
         with patch("app.pipeline.decide", return_value=self.make_decision()) as decide:
-            handle_message(gmail, message_id)
+            handle_message(cast(Any, gmail), message_id)
 
         self.assertEqual(gmail.calls, [
-            ("get", message_id), ("thread", thread_id), ("send", message_id),
+            ("get", message_id), ("thread", thread_id), ("thread", thread_id), ("send", message_id),
             ("label", message_id, "ai-processed"),
         ])
         self.assertEqual(decide.call_args.args[0].latest_message, "Please help")
@@ -355,8 +365,8 @@ class GmailHandlerTests(unittest.TestCase):
         gmail.fail_after_send = True
         with patch("app.pipeline.decide", return_value=self.make_decision()) as decide:
             with self.assertRaisesRegex(RuntimeError, "Response lost"):
-                handle_message(gmail, message_id)
-            handle_message(gmail, message_id)
+                handle_message(cast(Any, gmail), message_id)
+            handle_message(cast(Any, gmail), message_id)
             decide.assert_called_once()
 
         self.assertEqual(gmail.calls.count(("send", message_id)), 1)
@@ -368,14 +378,27 @@ class GmailHandlerTests(unittest.TestCase):
         event = fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", message_id)
         self.assertEqual(event["result"]["action"], "reply")
 
+    def test_recovers_claim_left_processing(self):
+        thread_id, message_id = uuid4().hex, uuid4().hex
+        gmail = FakeGmail(thread_id, "How does tracking work?")
+        original_claim = db.start_event(message_id)
+        assert original_claim is not None
+        with patch("app.pipeline.decide", return_value=self.make_decision()):
+            handle_message(cast(Any, gmail), message_id)
+        event = fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", message_id)
+        self.assertEqual(event["id"], original_claim["id"])
+        self.assertEqual(event["attempts"], 2)
+        self.assertEqual(event["status"], "processed")
+        self.assertEqual(gmail.calls.count(("send", message_id)), 1)
+
     def test_retry_routes_uncertain_send_to_human_without_resending(self):
         thread_id, message_id = uuid4().hex, uuid4().hex
         gmail = FakeGmail(thread_id, "How does tracking work?")
         gmail.fail_before_send = True
         with patch("app.pipeline.decide", return_value=self.make_decision()) as decide:
             with self.assertRaisesRegex(RuntimeError, "outcome unknown"):
-                handle_message(gmail, message_id)
-            handle_message(gmail, message_id)
+                handle_message(cast(Any, gmail), message_id)
+            handle_message(cast(Any, gmail), message_id)
             decide.assert_called_once()
 
         self.assertEqual(gmail.calls.count(("send", message_id)), 1)
@@ -395,11 +418,11 @@ class GmailHandlerTests(unittest.TestCase):
             reason="fulfillment-review", proposed_action="ship-panels",
         )
         with patch("app.pipeline.decide", return_value=decision) as decide:
-            handle_message(gmail, message_id)
+            handle_message(cast(Any, gmail), message_id)
             later_id = uuid4().hex
             gmail.message = {**gmail.message, "id": later_id, "labelIds": []}
             gmail.thread_messages.append(gmail.message)
-            handle_message(gmail, later_id)
+            handle_message(cast(Any, gmail), later_id)
             decide.assert_called_once()
 
         ticket = fetch_row("SELECT * FROM tickets WHERE gmail_thread_id = %s", thread_id)
@@ -411,11 +434,13 @@ class GmailHandlerTests(unittest.TestCase):
     def test_no_claim_labels_without_fetching_or_processing(self):
         message_id = uuid4().hex
         gmail = FakeGmail(uuid4().hex, "Already handled")
-        event_id = db.start_event(message_id)["id"]
+        claim = db.start_event(message_id)
+        assert claim is not None
+        event_id = claim["id"]
         db.finish_event(event_id, "processed", {"already": "handled"})
         original_event = fetch_row("SELECT * FROM events WHERE id = %s", event_id)
 
-        handle_message(gmail, message_id)
+        handle_message(cast(Any, gmail), message_id)
 
         self.assertEqual(gmail.calls, [("label", message_id, "ai-processed")])
         self.assertEqual(gmail.events_at_label, [original_event])
@@ -430,7 +455,7 @@ class GmailHandlerTests(unittest.TestCase):
         event_ids = []
         for expected_attempt in (1, 2, 3):
             with self.assertRaises(psycopg.DataError) as failure:
-                handle_message(gmail, message_id)
+                handle_message(cast(Any, gmail), message_id)
             event = fetch_row("SELECT * FROM events WHERE gmail_message_id = %s", message_id)
             ticket = fetch_row("SELECT * FROM tickets WHERE gmail_thread_id = %s", thread_id)
             event_ids.append(event["id"])

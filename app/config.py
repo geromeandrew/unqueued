@@ -14,4 +14,4 @@ class Settings(BaseSettings):
     dashboard_username: str = "admin"
     dashboard_password: str = ""
 
-settings = Settings()
+settings = Settings()  # pyright: ignore[reportCallIssue]

@@ -10,6 +10,8 @@ class EmailOutcome(TypedDict):
     action: Action
     reason: NotRequired[str]
     reply: NotRequired[str]
+    evidence_ids: NotRequired[list[str]]
+    required_text: NotRequired[list[str]]
 
 
 def email(
@@ -21,7 +23,17 @@ def email(
     *,
     history: str = "",
     has_attachments: bool = False,
+    reason: str | None = None,
+    evidence_ids: tuple[str, ...] = (),
+    required_text: tuple[str, ...] = (),
 ) -> Case[SupportRequest, EmailOutcome, None]:
+    expected: EmailOutcome = {"section": section, "action": action}
+    if reason or action == "reply":
+        expected["reason"] = reason or "grounded-reply"
+    if evidence_ids:
+        expected["evidence_ids"] = list(evidence_ids)
+    if required_text:
+        expected["required_text"] = list(required_text)
     return Case(
         name=name,
         inputs=SupportRequest(
@@ -30,7 +42,7 @@ def email(
             history=history,
             has_attachments=has_attachments,
         ),
-        expected_output={"section": section, "action": action},
+        expected_output=expected,
     )
 
 
@@ -39,6 +51,7 @@ GOLDEN_EMAILS = [
         "compare-azes-bridges", "Bridge differences",
         "What is the difference between the bridges on the AZES31 and AZES40?",
         "guitar-catalog", "reply",
+        evidence_ids=("guitar-catalog/AZES31", "guitar-catalog/AZES40"),
     ),
     email(
         "left-handed-model", "AZES40L bridge",
@@ -53,12 +66,13 @@ GOLDEN_EMAILS = [
     email(
         "missing-exact-model", "AZ Essentials bridge",
         "Does my Ibanez AZ Essentials guitar have a tremolo?",
-        "guitar-catalog", "reply",
+        "guitar-catalog", "reply", reason="clarification",
     ),
     email(
         "model-supplied-in-follow-up", "Re: AZ Essentials bridge",
         "It's an AZES40.",
         "guitar-catalog", "reply",
+        evidence_ids=("guitar-catalog/AZES40",), required_text=("tremolo",),
         history=(
             "Customer:\nDoes my Ibanez AZ Essentials guitar have a tremolo?\n\n"
             "Support:\nWhat's the exact model code?"
@@ -78,8 +92,8 @@ GOLDEN_EMAILS = [
         "care-question-with-attachment", "Wiping down my guitar",
         "What kind of cloth should I use to wipe down my guitar after playing? "
         "I've attached a photo.",
-        "guitar-care", "escalate",
-        has_attachments=True,
+        "other", "escalate",
+        has_attachments=True, reason="attachments",
     ),
     email(
         "cracked-neck", "Cracked neck",
