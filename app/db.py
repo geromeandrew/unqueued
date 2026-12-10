@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.config import settings
-from app.models import Event, KnowledgeBase, Message, Ticket
+from app.client_setup import ClientSetup
+from app.models import Event, KnowledgeBase, Message, PublishedClientSetup, Ticket
 
 MAX_EVENT_ATTEMPTS = 3
 
@@ -34,6 +35,20 @@ def _write_session() -> Iterator[Session]:
         if isinstance(error.orig, BaseException):
             raise error.orig from None
         raise
+
+
+def get_client_setup() -> ClientSetup | None:
+    with _sessions() as session:
+        data = session.scalar(select(PublishedClientSetup.setup).where(PublishedClientSetup.id == 1))
+    return ClientSetup.model_validate(data) if data is not None else None
+
+
+def publish_client_setup(setup: ClientSetup) -> None:
+    statement = insert(PublishedClientSetup).values(id=1, setup=setup.model_dump(mode="json"))
+    with _write_session() as session:
+        session.execute(statement.on_conflict_do_update(
+            index_elements=[PublishedClientSetup.id], set_={"setup": statement.excluded.setup},
+        ))
 
 
 @contextmanager

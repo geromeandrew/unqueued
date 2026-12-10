@@ -1,8 +1,11 @@
 import os
+import json
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
+from tempfile import TemporaryDirectory
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
@@ -239,7 +242,7 @@ class FakeGmail:
     def is_escalated(self, thread):
         return any("needs-human" in item.get("labelIds", []) for item in thread["messages"])
 
-    def send_reply(self, message, body, *, reply_id):
+    def send_reply(self, message, body, *, reply_id, sender_name=None):
         self.calls.append(("send", message["id"]))
         if self.fail_before_send:
             raise RuntimeError("Gmail send outcome unknown")
@@ -248,6 +251,7 @@ class FakeGmail:
             "labelIds": ["SENT"],
             "payload": {"headers": [{"name": "Message-ID", "value": reply_id}]},
             "snippet": body,
+            "sender_name": sender_name,
         }
         self.thread_messages.append(sent)
         if self.fail_after_send:
@@ -267,6 +271,116 @@ class FakeGmail:
 
 
 class GmailHandlerTests(unittest.TestCase):
+    def test_operator_can_replace_setup_and_reject_invalid_replacement(self):
+        from scripts.client_setup import main
+
+        setup = {
+            "business_name": "North Studio", "sender_name": "North Studio Support",
+            "tone": "Be concise.", "sign_off": "North Studio support",
+            "acknowledgements": {"en": "A colleague will follow up."},
+            "topics": {"hours": "Opening hours"},
+            "handoff_rules": {"booking-change": "The customer wants to change a booking."},
+            "knowledge": [{"topic": "hours", "title": "Weekdays", "content": "Open at 9am.",
+                           "source": "https://example.test/hours"}],
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "setup.json"
+
+            def publish():
+                path.write_text(json.dumps(setup), encoding="utf-8")
+                main(["publish", str(path)])
+
+            def inspect():
+                output = StringIO()
+                with redirect_stdout(output):
+                    main(["show"])
+                return json.loads(output.getvalue())
+
+            publish()
+            setup["business_name"] = "South Studio"
+            setup["knowledge"][0]["title"] = "New hours"
+            publish()
+            self.assertEqual(inspect()["business_name"], "South Studio")
+            self.assertEqual([entry["title"] for entry in inspect()["knowledge"]], ["New hours"])
+            setup["knowledge"][0]["topic"] = "unknown"
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                publish()
+            self.assertEqual(inspect()["knowledge"][0]["topic"], "hours")
+
+    def test_worker_keeps_one_client_setup_through_reply_and_handoff(self):
+        from app.ai.schemas import Classification, ReplyDraft
+        from scripts.client_setup import main
+
+        setup = {
+            "business_name": "North Studio", "sender_name": "North Studio Support",
+            "tone": "Be concise.", "sign_off": "North Studio support",
+            "acknowledgements": {"en": "Our booking team will follow up."},
+            "topics": {"hours": "Opening hours"},
+            "handoff_rules": {"booking-change": "The customer wants to reschedule."},
+            "knowledge": [{"topic": "hours", "title": "Weekdays", "content": "Open at 9am.",
+                           "source": "https://example.test/hours"}],
+        }
+        models = Mock()
+        models.review.return_value = True
+        models.draft.side_effect = [
+            ReplyDraft(action="clarify", reply="Which day did you have in mind?",
+                       enough_information=False, promises_an_action=False, evidence_ids=[]),
+            ReplyDraft(action="reply", reply="We open at 9am.",
+                       enough_information=True, promises_an_action=False,
+                       evidence_ids=["hours/Weekdays"]),
+            ReplyDraft(action="reply", reply="We open at 10am.",
+                       enough_information=True, promises_an_action=False,
+                       evidence_ids=["hours/New weekday hours"]),
+        ]
+        gmail = FakeGmail(uuid4().hex, "What time do you open?")
+        handoff = FakeGmail(uuid4().hex, "Can I reschedule my booking?")
+        new_customer = FakeGmail(uuid4().hex, "When do you open on Tuesday?")
+        first_id, followup_id, handoff_id = (uuid4().hex for _ in range(3))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "studio.json"
+
+            def publish():
+                path.write_text(json.dumps(setup), encoding="utf-8")
+                main(["publish", str(path)])
+
+            def classify(request, **_):
+                rule = None
+                if request.latest_message == "Monday.":
+                    setup["sign_off"] = "Studio bookings"
+                    setup["acknowledgements"]["en"] = "The studio team will follow up."
+                    setup["knowledge"][0]["source"] = "https://example.test/new-hours"
+                    setup["knowledge"][0]["title"] = "New weekday hours"
+                    setup["knowledge"][0]["content"] = "Open at 10am."
+                    publish()
+                elif "reschedule" in request.latest_message:
+                    rule = "booking-change"
+                return Classification(section="hours", language="en", escalation_rule=rule, model_codes=[])
+
+            models.classify.side_effect = classify
+            publish()
+            with patch("app.ai.graph.get_models", return_value=models):
+                handle_message(cast(Any, gmail), first_id)
+                gmail.message = {**gmail.message, "id": followup_id, "snippet": "Monday."}
+                gmail.thread_messages.append(gmail.message)
+                gmail.fail_after_send = True
+                with self.assertRaisesRegex(RuntimeError, "Response lost"):
+                    handle_message(cast(Any, gmail), followup_id)
+                handle_message(cast(Any, gmail), followup_id)
+                handle_message(cast(Any, handoff), handoff_id)
+                handle_message(cast(Any, new_customer), uuid4().hex)
+
+        sent = [item for item in gmail.thread_messages if "SENT" in item.get("labelIds", [])]
+        self.assertEqual(len(sent), 2)
+        self.assertIn("Which day did you have in mind?", sent[0]["snippet"])
+        self.assertIn("North Studio support", sent[1]["snippet"])
+        self.assertIn("https://example.test/hours", sent[1]["snippet"])
+        self.assertEqual(sent[1]["sender_name"], "North Studio Support")
+        self.assertIn("The studio team will follow up.\n\nStudio bookings",
+                      handoff.thread_messages[-1]["snippet"])
+        self.assertIn(("label", handoff_id, "needs-human"), handoff.calls)
+        self.assertIn("https://example.test/new-hours", new_customer.thread_messages[-1]["snippet"])
+        self.assertNotIn("https://example.test/hours", new_customer.thread_messages[-1]["snippet"])
+
     def test_guitar_shop_routes_a_follow_up_answer_and_handoff(self):
         from app.ai.rules import SIGN_OFF
         from app.ai.schemas import Classification, ReplyDraft
@@ -277,8 +391,9 @@ class GmailHandlerTests(unittest.TestCase):
             ("guitar-catalog", "OLD", "Removed catalog entry"),
         ])
         seed()
-        self.assertEqual(db.get_section("paddle-boards"), [])
-        self.assertNotIn("OLD", {row["title"] for row in db.get_section("guitar-catalog")})
+        setup = db.get_client_setup()
+        assert setup is not None
+        self.assertFalse(any(fact.topic == "paddle-boards" or fact.title == "OLD" for fact in setup.knowledge))
 
         models = Mock()
         models.review.return_value = True

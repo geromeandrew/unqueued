@@ -21,6 +21,14 @@ class Base(DeclarativeBase):
     """Map tables managed by Alembic."""
 
 
+class PublishedClientSetup(Base):
+    __tablename__ = "client_setup"
+    __table_args__ = (CheckConstraint("id = 1", name="client_setup_singleton_check"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    setup: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
 class Event(Base):
     __tablename__ = "events"
     __table_args__ = (

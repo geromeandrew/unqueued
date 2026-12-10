@@ -1,0 +1,30 @@
+{
+  "business_name": "North Studio",
+  "sender_name": "North Studio Support",
+  "tone": "Be calm, concise, and friendly.",
+  "sign_off": "North Studio support",
+  "acknowledgements": {
+    "en": "Thanks for your message. Our booking team will follow up."
+  },
+  "topics": {
+    "hours": "Studio opening hours on weekdays and weekends"
+  },
+  "handoff_rules": {
+    "booking-change": "The customer asks to change or cancel an existing booking.",
+    "payment-request": "The customer asks about a specific payment or refund."
+  },
+  "knowledge": [
+    {
+      "topic": "hours",
+      "title": "Weekday hours",
+      "content": "The studio opens at 9am and closes at 6pm Monday through Friday.",
+      "source": "https://example.com/studio-hours"
+    },
+    {
+      "topic": "hours",
+      "title": "Weekend hours",
+      "content": "The studio opens at 10am and closes at 4pm on Saturday. It is closed on Sunday.",
+      "source": "https://example.com/studio-hours"
+    }
+  ]
+}

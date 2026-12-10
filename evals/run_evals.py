@@ -4,12 +4,11 @@ from functools import cache
 from pydantic_evals import Dataset
 from pydantic_evals.evaluators import Evaluator, EvaluatorContext
 
-from app.ai.graph import build_graph, decide, get_models
-from app.ai.knowledge import approved_entry
+from app.ai.graph import build_client_pipeline, decide
 from app.ai.rules import valid_reply
 from app.ai.schemas import SupportRequest
 from evals.golden_emails import GOLDEN_EMAILS, EmailOutcome
-from scripts.seed_knowledge_base import KNOWLEDGE_BASE_DIR, parse
+from scripts.seed_knowledge_base import guitar_shop_setup
 
 
 @dataclass
@@ -47,16 +46,7 @@ class DecisionQuality(Evaluator[SupportRequest, EmailOutcome, None]):
 
 @cache
 def evaluation_pipeline():
-    snapshot = {}
-    for path in sorted(KNOWLEDGE_BASE_DIR.glob("*.md")):
-        for section, title, content in parse(path):
-            approved_entry(section, title, content)
-            snapshot.setdefault(section, []).append({"title": title, "content": content})
-    models = get_models()
-    return build_graph(
-        models.classify, models.draft, lambda section: snapshot.get(section, []),
-        review=models.review,
-    )
+    return build_client_pipeline(guitar_shop_setup())
 
 
 dataset = Dataset(
