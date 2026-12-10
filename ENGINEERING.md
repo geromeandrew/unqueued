@@ -16,7 +16,7 @@ Use a development database and dedicated test inbox: migrations change the selec
 
 ## Persistence and implementation choices
 
-`app/models.py` maps four tables. `tickets` stores thread-level status and category; `messages` stores inbound and outbound bodies; `events` stores message-level claims, attempts, errors and decision metadata; `knowledge_base` stores section, title and content. `app/db.py` performs PostgreSQL operations with SQLAlchemy. Its write helpers use separate transactions, so reading the sequence in `app/pipeline.py` matters when reasoning about partial failures. `migrations/versions/` holds Alembic schema revisions.
+`app/models.py` maps the Client setup and support record tables. `tickets` stores thread-level status and category; `messages` stores inbound and outbound bodies; `events` stores message-level claims, attempts, errors and decision metadata; `knowledge_base` stores section, title and content. `app/db.py` performs PostgreSQL operations with SQLAlchemy. Its write helpers use separate transactions, so reading the sequence in `app/pipeline.py` matters when reasoning about partial failures. `migrations/versions/` holds Alembic schema revisions.
 
 Mailbox guards in `app/guards.py` skip sent and self-addressed messages, automatic submissions, and bulk or list mail. The Gmail adapter extracts message content and history, sends threaded replies, and manages labels. An escalated thread remains with a colleague until its `needs-human` label is removed. The event is finished before the `ai-processed` label is applied, allowing a later poll to repair a failed label operation without rerunning the decision.
 
@@ -59,8 +59,7 @@ uv run python -m scripts.try_pipeline "What is the difference between the AZES31
 
 The seeded snapshot covers 73 models from the Ibanez Asia catalog across AZ,
 AZES, AZS, Q, S, and Artcore. It includes the official source for each model.
-The seed command replaces the managed snapshot and retires the former shop's
-knowledge sections in one transaction.
+The seed command publishes the bundled guitar shop setup in one transaction.
 
 The sample prints a `Decision` without reading or sending Gmail. To test actual
 delivery, point the Gmail credentials at a dedicated test inbox and run
@@ -211,7 +210,7 @@ flowchart LR
     adapter --> request["SupportRequest"]
     request --> graph["LangGraph support workflow"]
     graph -->|"classify and draft"| openai["OpenAI via ChatOpenAI"]
-    graph -->|"retrieve approved entries"| kb["Postgres knowledge_base"]
+    graph -->|"retrieve approved entries"| kb["Postgres client_setup"]
     graph --> decision["Decision"]
     decision --> adapter
     adapter -->|"send and apply labels"| inbox
@@ -283,7 +282,7 @@ email = request.model_dump_json(exclude={"has_attachments"})
 result = runnable.invoke([SystemMessage(content=prompt), HumanMessage(content=email)])
 ```
 
-`classify()` passes `CLASSIFIER_PROMPT`. It asks the model to interpret the latest email, pick a topic and distinguish cases that need a person. Damage and requests that need shop records go to a colleague. `draft()` builds a different system message by appending the detected language and retrieved knowledge as JSON to `DRAFT_PROMPT`. Both calls send customer data as a separate user message and instruct the model to treat it as untrusted input. The Gmail-derived attachment flag stays in Python.
+`classify()` uses the published Client name, topics, Handoff rules, and guidance. `draft()` adds the Client tone, language, and retrieved knowledge. Both stages send customer data separately as an untrusted user message. The attachment flag stays in Python.
 
 `_invoke()` logs the stage, latency and token counts when a response returns. Provider or parsing errors and unusable parsed results become `ModelResponseError`, which gives the graph a single failure path for each model stage. Customer-provided personal details in the subject or text can reach OpenAI. Use synthetic examples when inspecting prompts and outputs.
 
@@ -291,11 +290,11 @@ result = runnable.invoke([SystemMessage(content=prompt), HumanMessage(content=em
 
 The [seed script](scripts/seed_knowledge_base.py) publishes the Markdown snapshot in a transaction. The filename becomes the section and each second-level heading becomes an entry title. For example, `AZES31` becomes the evidence ID `guitar-catalog/AZES31`.
 
-Retrieval loads the two shop policy sections and the classified topic. Model codes and family names select matching catalog entries; the alias `AZ Essentials` resolves to the AZES family. A comparison can use named models across families. A broad catalog question receives the full regional snapshot. A model-specific care question can use care and catalog facts together. Factual entries carry approved HTTPS source links. Missing sections, unknown models, invalid entries, and context above 64,000 characters produce distinct handoff reasons. A database exception follows the poller's event retry path.
+Retrieval selects approved facts for the classified topic from the request's setup. The guitar shop example also matches exact models and families. Missing facts, unknown models, and overly large contexts lead to a Handoff.
 
 ### 3.4 Build and invoke the graph
 
-`build_graph(classify, draft, get_section)` takes three callables. In production, `get_pipeline()` connects those parameters to the model adapter and PostgreSQL. The offline tests supply fixed functions for the same parameters. The workflow structure is shared across both uses.
+`build_client_pipeline(setup)` connects the model adapter to one published Client setup for the request. Offline tests can also pass fixed model and knowledge functions to `build_graph()`.
 
 ```python
 class SupportState(TypedDict):
@@ -326,15 +325,9 @@ return builder.compile()
 | `draft_reply()` | `draft` or `escalation_reason="drafter-unavailable"` | Both paths go to `decide`. |
 | `decide` | `{"decision": decide_reply(state)}` | The graph ends with a Python-generated `Decision` in state. |
 
-The public `decide()` function takes a `SupportRequest` and invokes the compiled graph.
+The public `decide()` function reads the active Client setup, bounds the history, and invokes the graph with the request.
 
-```python
-def decide(request: SupportRequest) -> Decision:
-    bounded = request.model_copy(update={"history": request.history[-MAX_HISTORY_CHARS:]})
-    return get_pipeline().invoke({"request": bounded})["decision"]
-```
-
-The history bound retains the most recent 12,000 characters. Before calling OpenAI, `classify_email()` rejects a blank latest body, a latest body over 8,000 characters, or a subject over 500 characters. For a normal-size email with an attachment, classification can still supply the acknowledgement language. The attachment flag redirects the graph to the final node, and the file bytes stay in Gmail. The compiled graph is cached per process. Each invocation gets its own state. `get_models()` caches the OpenAI clients separately, which lets the CLI render the graph without initializing a provider connection.
+The history bound retains the most recent 12,000 characters. Before calling OpenAI, `classify_email()` rejects a blank latest body, a latest body over 8,000 characters, or a subject over 500 characters. The attachment flag routes directly to a Handoff, and the file bytes stay in Gmail. Each invocation gets its own state. `get_models()` caches the OpenAI clients separately, which lets the CLI render the graph without initializing a provider connection.
 
 ### 3.5 Turn draft fields into a policy decision
 

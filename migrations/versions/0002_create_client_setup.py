@@ -13,7 +13,7 @@ depends_on = None
 def upgrade() -> None:
     op.create_table(
         "client_setup",
-        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=False),
         sa.Column("setup", postgresql.JSONB(), nullable=False),
         sa.CheckConstraint("id = 1", name="client_setup_singleton_check"),
     )

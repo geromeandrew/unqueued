@@ -1,7 +1,8 @@
 import argparse
 
-from app.ai.graph import decide, get_pipeline
+from app.ai.graph import build_client_pipeline, decide
 from app.ai.schemas import SupportRequest
+from scripts.seed_knowledge_base import guitar_shop_setup
 
 
 def main() -> None:
@@ -13,7 +14,7 @@ def main() -> None:
     parser.add_argument("--graph", action="store_true", help="Print the compiled Mermaid graph.")
     args = parser.parse_args()
     if args.graph:
-        print(get_pipeline().get_graph().draw_mermaid())
+        print(build_client_pipeline(guitar_shop_setup()).get_graph().draw_mermaid())
         return
     if args.message is None:
         parser.error("provide a message or use --graph")

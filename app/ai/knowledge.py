@@ -2,10 +2,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.ai.schemas import Classification
-from app.client_setup import ClientSetup
+from app.client_setup import MAX_KNOWLEDGE_CHARS, ClientSetup
 
 POLICY_SECTIONS = ("brand-and-tone", "escalation-rules")
-MAX_KNOWLEDGE_CHARS = 64_000
 SOURCE_PREFIXES = ("https://www.ibanez.com/", "https://www.hoshinogakki.co.jp/")
 
 
@@ -21,17 +20,13 @@ class KnowledgeError(ValueError):
     """The published knowledge cannot support this decision."""
 
 
-def approved_entry(
-    section: str, title: str, content: str, *, published: bool = False,
-) -> KnowledgeEntry:
+def approved_entry(section: str, title: str, content: str) -> KnowledgeEntry:
     if not title.strip() or not content.strip():
         raise KnowledgeError("invalid-knowledge")
     source = None
     if section not in POLICY_SECTIONS:
         content, separator, source = content.rpartition("\nSource: ")
-        if not separator or not content.strip() or not source.startswith(
-            ("https://",) if published else SOURCE_PREFIXES
-        ) or any(
+        if not separator or not content.strip() or not source.startswith(SOURCE_PREFIXES) or any(
             char.isspace() for char in source
         ):
             raise KnowledgeError("invalid-knowledge")
@@ -58,7 +53,7 @@ def retrieve(
         get_sections(sections) if get_sections else {name: get_section(name) for name in sections}
     ) if setup is None else {
         name: [
-            {"title": fact.title, "content": f"{fact.content}\nSource: {fact.source}"}
+            {"title": fact.title, "content": fact.content, "source": fact.source}
             for fact in setup.knowledge if fact.topic == name
         ] for name in sections
     }
@@ -83,7 +78,10 @@ def retrieve(
                 raise KnowledgeError("unknown-model-code")
             rows = matched_rows
         for row in rows:
-            entry = approved_entry(name, row["title"], row["content"], published=setup is not None)
+            if setup is None:
+                entry = approved_entry(name, row["title"], row["content"])
+            else:
+                entry = KnowledgeEntry(name, f"{name}/{row['title']}", row["content"], row["source"])
             size += len(entry.evidence_id) + len(entry.content) + len(entry.source or "")
             if size > MAX_KNOWLEDGE_CHARS:
                 raise KnowledgeError("knowledge-too-large")

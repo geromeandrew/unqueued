@@ -200,27 +200,6 @@ def get_models() -> OpenAIModels:
     return OpenAIModels(settings.classifier_model, settings.agent_model)
 
 
-@cache
-def get_pipeline():
-    def get_section(section: str) -> list[dict[str, str]]:
-        from app import db
-
-        return db.get_section(section)
-
-    def get_sections(sections: tuple[str, ...]) -> dict[str, list[dict[str, str]]]:
-        from app import db
-
-        return db.get_sections(sections)
-
-    return build_graph(
-        lambda request: get_models().classify(request),
-        lambda request, classification, entries: get_models().draft(request, classification, entries),
-        get_section,
-        get_sections=get_sections,
-        review=lambda request, body, entries: get_models().review(request, body, entries),
-    )
-
-
 def build_client_pipeline(setup: ClientSetup):
     return build_graph(
         lambda request: get_models().classify(request, setup=setup),

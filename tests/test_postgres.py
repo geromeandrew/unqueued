@@ -1,6 +1,10 @@
 import os
 import json
+from base64 import urlsafe_b64decode
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from email import policy
+from email.parser import BytesParser
+from functools import partial
 from io import StringIO
 from tempfile import TemporaryDirectory
 import sys
@@ -13,6 +17,7 @@ from uuid import uuid4
 from typing import Any, cast
 
 import psycopg
+import httpx
 from alembic import command
 from alembic.config import Config
 from psycopg import sql
@@ -214,6 +219,7 @@ class FakeGmail:
 
     def __init__(self, thread_id, snippet):
         self.calls = []
+        self.users = Mock()
         self.events_at_label = []
         self.messages_at_label = []
         self.message: dict[str, Any] = {
@@ -222,6 +228,7 @@ class FakeGmail:
                 "headers": [
                     {"name": "From", "value": "Customer <customer@example.test>"},
                     {"name": "Subject", "value": "Can you help?"},
+                    {"name": "Message-ID", "value": "<customer@example.test>"},
                 ],
             },
             "snippet": snippet,
@@ -243,15 +250,21 @@ class FakeGmail:
         return any("needs-human" in item.get("labelIds", []) for item in thread["messages"])
 
     def send_reply(self, message, body, *, reply_id, sender_name=None):
+        from app.gmail import Gmail
+
         self.calls.append(("send", message["id"]))
         if self.fail_before_send:
             raise RuntimeError("Gmail send outcome unknown")
+        Gmail.send_reply(cast(Any, self), message, body, reply_id=reply_id, sender_name=sender_name)
+        submitted = self.users.messages.return_value.send.call_args.kwargs["body"]
+        email = BytesParser(policy=policy.default).parsebytes(urlsafe_b64decode(submitted["raw"]))
         sent = {
             "id": uuid4().hex,
+            "threadId": submitted["threadId"],
             "labelIds": ["SENT"],
-            "payload": {"headers": [{"name": "Message-ID", "value": reply_id}]},
-            "snippet": body,
-            "sender_name": sender_name,
+            "payload": {"headers": [{"name": "Message-ID", "value": email["Message-ID"]}]},
+            "snippet": email.get_content().rstrip("\n"),
+            "sender_name": email["From"].addresses[0].display_name,
         }
         self.thread_messages.append(sent)
         if self.fail_after_send:
@@ -306,8 +319,22 @@ class GmailHandlerTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 publish()
             self.assertEqual(inspect()["knowledge"][0]["topic"], "hours")
+            setup["knowledge"][0]["topic"] = "hours"
+            setup["knowledge"][0]["content"] = "x" * 64_001
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                publish()
+            self.assertEqual(inspect()["knowledge"][0]["content"], "Open at 9am.")
+            setup["knowledge"][0]["content"] = "Open at 9am."
+            setup["sign_off"] = "Thanks!"
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                publish()
+            self.assertEqual(inspect()["sign_off"], "North Studio support")
 
     def test_worker_keeps_one_client_setup_through_reply_and_handoff(self):
+        from langchain_openai import ChatOpenAI
+        from pydantic import SecretStr
+
+        from app.ai.openai_models import OpenAIModels
         from app.ai.schemas import Classification, ReplyDraft
         from scripts.client_setup import main
 
@@ -318,11 +345,9 @@ class GmailHandlerTests(unittest.TestCase):
             "topics": {"hours": "Opening hours"},
             "handoff_rules": {"booking-change": "The customer wants to reschedule."},
             "knowledge": [{"topic": "hours", "title": "Weekdays", "content": "Open at 9am.",
-                           "source": "https://example.test/hours"}],
+                           "source": "HTTPS://example.test/hours"}],
         }
-        models = Mock()
-        models.review.return_value = True
-        models.draft.side_effect = [
+        drafts = iter([
             ReplyDraft(action="clarify", reply="Which day did you have in mind?",
                        enough_information=False, promises_an_action=False, evidence_ids=[]),
             ReplyDraft(action="reply", reply="We open at 9am.",
@@ -331,7 +356,7 @@ class GmailHandlerTests(unittest.TestCase):
             ReplyDraft(action="reply", reply="We open at 10am.",
                        enough_information=True, promises_an_action=False,
                        evidence_ids=["hours/New weekday hours"]),
-        ]
+        ])
         gmail = FakeGmail(uuid4().hex, "What time do you open?")
         handoff = FakeGmail(uuid4().hex, "Can I reschedule my booking?")
         new_customer = FakeGmail(uuid4().hex, "When do you open on Tuesday?")
@@ -343,43 +368,70 @@ class GmailHandlerTests(unittest.TestCase):
                 path.write_text(json.dumps(setup), encoding="utf-8")
                 main(["publish", str(path)])
 
-            def classify(request, **_):
-                rule = None
-                if request.latest_message == "Monday.":
-                    setup["sign_off"] = "Studio bookings"
-                    setup["acknowledgements"]["en"] = "The studio team will follow up."
-                    setup["knowledge"][0]["source"] = "https://example.test/new-hours"
-                    setup["knowledge"][0]["title"] = "New weekday hours"
-                    setup["knowledge"][0]["content"] = "Open at 10am."
-                    publish()
-                elif "reschedule" in request.latest_message:
-                    rule = "booking-change"
-                return Classification(section="hours", language="en", escalation_rule=rule, model_codes=[])
+            def respond(request):
+                payload = json.loads(request.content)
+                prompt, email = [message["content"] for message in payload["messages"]]
+                latest_message = json.loads(email)["latest_message"]
+                self.assertIn("North Studio", prompt)
+                self.assertIn("The customer wants to reschedule.", prompt)
+                if prompt.startswith("Triage"):
+                    self.assertIn("Opening hours", prompt)
+                    rule = "booking-change" if "reschedule" in latest_message else None
+                    if latest_message == "Monday.":
+                        setup["sign_off"] = "Studio bookings"
+                        setup["acknowledgements"]["en"] = "The studio team will follow up."
+                        setup["knowledge"][0]["source"] = "https://example.test/new-hours"
+                        setup["knowledge"][0]["title"] = "New weekday hours"
+                        setup["knowledge"][0]["content"] = "Open at 10am."
+                        publish()
+                    result = Classification(
+                        section="hours", language="en", escalation_rule=rule, model_codes=[],
+                    ).model_dump_json()
+                elif prompt.startswith("Draft"):
+                    self.assertIn("Be concise.", prompt)
+                    expected_fact = "New weekday hours" if "Tuesday" in latest_message else "Weekdays"
+                    self.assertIn(f"hours/{expected_fact}", prompt)
+                    result = next(drafts).model_dump_json()
+                else:
+                    self.assertIn("cited_facts", prompt)
+                    result = '{"supported": true}'
+                return httpx.Response(200, json={
+                    "id": "chatcmpl-test", "object": "chat.completion", "created": 0,
+                    "model": payload["model"],
+                    "choices": [{
+                        "index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": result},
+                    }],
+                })
 
-            models.classify.side_effect = classify
             publish()
-            with patch("app.ai.graph.get_models", return_value=models):
-                handle_message(cast(Any, gmail), first_id)
-                gmail.message = {**gmail.message, "id": followup_id, "snippet": "Monday."}
-                gmail.thread_messages.append(gmail.message)
-                gmail.fail_after_send = True
-                with self.assertRaisesRegex(RuntimeError, "Response lost"):
+            with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+                adapter = partial(ChatOpenAI, api_key=SecretStr("fake-for-local-test"), http_client=client)
+                with patch("app.ai.openai_models.ChatOpenAI", adapter):
+                    models = OpenAIModels("openai:gpt-4.1-mini", "openai:gpt-4.1")
+                with patch("app.ai.graph.get_models", return_value=models):
+                    handle_message(cast(Any, gmail), first_id)
+                    gmail.message = {**gmail.message, "id": followup_id, "snippet": "Monday."}
+                    gmail.thread_messages.append(gmail.message)
+                    gmail.fail_after_send = True
+                    with self.assertRaisesRegex(RuntimeError, "Response lost"):
+                        handle_message(cast(Any, gmail), followup_id)
                     handle_message(cast(Any, gmail), followup_id)
-                handle_message(cast(Any, gmail), followup_id)
-                handle_message(cast(Any, handoff), handoff_id)
-                handle_message(cast(Any, new_customer), uuid4().hex)
+                    handle_message(cast(Any, handoff), handoff_id)
+                    handle_message(cast(Any, new_customer), uuid4().hex)
 
         sent = [item for item in gmail.thread_messages if "SENT" in item.get("labelIds", [])]
         self.assertEqual(len(sent), 2)
         self.assertIn("Which day did you have in mind?", sent[0]["snippet"])
         self.assertIn("North Studio support", sent[1]["snippet"])
-        self.assertIn("https://example.test/hours", sent[1]["snippet"])
+        self.assertIn("HTTPS://example.test/hours", sent[1]["snippet"])
+        self.assertEqual(sent[1]["threadId"], gmail.message["threadId"])
         self.assertEqual(sent[1]["sender_name"], "North Studio Support")
         self.assertIn("The studio team will follow up.\n\nStudio bookings",
                       handoff.thread_messages[-1]["snippet"])
         self.assertIn(("label", handoff_id, "needs-human"), handoff.calls)
         self.assertIn("https://example.test/new-hours", new_customer.thread_messages[-1]["snippet"])
-        self.assertNotIn("https://example.test/hours", new_customer.thread_messages[-1]["snippet"])
+        self.assertNotIn("HTTPS://example.test/hours", new_customer.thread_messages[-1]["snippet"])
 
     def test_guitar_shop_routes_a_follow_up_answer_and_handoff(self):
         from app.ai.rules import SIGN_OFF
