@@ -12,7 +12,21 @@ A Gmail thread identifies a ticket; an inbound Gmail message identifies an event
 
 Copy `.env.example` to `.env` if needed. Set `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, and `OPENAI_API_KEY`. `CLASSIFIER_MODEL` and `AGENT_MODEL` override the model IDs; `POLL_INTERVAL_SECONDS` controls the loop. The code default for polling is 60 seconds, while the example file sets 30. `app/config.py` defines application settings; the OpenAI integration reads its API key from the environment. `scripts/get_refresh_token.py` and `scripts/gmail_check.py` assist with Gmail setup and inspection. Do not commit credentials.
 
-Use a development database and dedicated test inbox: migrations change the selected database, seeding replaces the managed knowledge snapshot, and the poller can send real replies. Customer email content can be sent to the configured model provider. The playground invokes the graph without Gmail delivery, but live examples still call the model and database. The graph diagram and offline unit tests do not need those services.
+Use a development database and dedicated test inbox. Migrations change the selected database, publishing replaces its active Client setup, and the poller can send real replies. Customer email content can reach the configured model provider. The playground calls the model and database without sending Gmail. The graph diagram and offline unit tests run locally.
+
+### Manage the Client setup
+
+Each installation serves one Client and uses a dedicated PostgreSQL database and Gmail mailbox. For a new Client, fork the repository, configure the deployment's credentials, and run `uv run alembic upgrade head`. Copy the [service Client example](examples/service-client.json), then supply the Client's identity, tone, supported topics, Handoff rules, acknowledgement text, and approved facts with HTTPS sources.
+
+```powershell
+uv run python -m scripts.client_setup validate client.json
+uv run python -m scripts.client_setup publish client.json
+uv run python -m scripts.client_setup show
+```
+
+`validate` checks the file locally. `publish` validates again and replaces the whole active setup in one transaction. An invalid file leaves the previous setup active. To revise a setup, save the JSON returned by `show`, edit it, and publish it again. Republishing an earlier export restores that setup.
+
+For the existing guitar shop, migrate its current database and run `uv run python -m scripts.seed_knowledge_base` to publish the bundled setup while retaining support history. The worker requires a published setup at startup.
 
 ## Persistence and implementation choices
 
@@ -24,14 +38,14 @@ The `client_setup` table stores the installation's published Client settings and
 
 The guitar shop seed command builds its setup from the checked-in Markdown and shop defaults. Retrieval uses the selected topic, with additional exact-model checks for the guitar catalog example. Every factual entry requires an approved source URL. A valid citation identifies an approved entry. Evaluate separately whether the source supports each generated claim.
 
-For a change, follow the relevant input through the graph and the delivery boundary. When changing structured outputs, consider schemas, prompts, graph rules and tests together. When changing approved facts, update source Markdown and reseed the intended database. Run the offline tests first; use the disposable-Postgres suite for persistence and delivery changes, and synthetic messages for live model evaluations.
+When changing structured outputs, consider schemas, prompts, graph rules, and tests together. Publish an updated Client setup to change approved facts. For the bundled guitar shop, update its source Markdown and rerun the seed command. Run the offline tests first, use the disposable PostgreSQL suite for persistence and delivery changes, and use synthetic messages for live model evaluations.
 
 ---
 
 ## Overview
 
-Unqueued is a customer support worker for Unqueued Guitar Shop. It polls Gmail, drafts
-answers from a Postgres knowledge base, and hands policy-sensitive conversations
+Unqueued is a customer support worker for one Client per installation. It polls Gmail, drafts
+answers from the Client's published PostgreSQL setup, and hands policy-sensitive conversations
 to a colleague. LangGraph runs the decision workflow, LangChain calls OpenAI,
 and Pydantic validates the data passed between stages. Python decides what the
 poller sends and which cases need human review.
@@ -331,9 +345,9 @@ The history bound retains the most recent 12,000 characters. Before calling Open
 
 ### 3.5 Turn draft fields into a policy decision
 
-`decide_reply()` first checks for an early handoff reason. Handoffs use one of the fixed acknowledgement templates in `rules.py`, with English as the fallback.
+`decide_reply()` first checks for an early Handoff reason. A Handoff uses the acknowledgement for the detected language from the published Client setup and falls back to its English text.
 
-Factual replies must cite retrieved entries. The writer returns the email body, and Python adds the sign-off and approved source links before checking the final wording and length. A separate model reviews factual claims against the cited entries. The sign-off entry in retrieved tone guidance is excluded from the writer context so a stale database value cannot conflict with the application's sign-off. A clarification must end in a single question and carry no evidence IDs. “Does my AZ Essentials have a tremolo?” can get a model-code question. Replying “AZES40” in the same thread can then get a sourced answer.
+Factual replies must cite retrieved entries. The writer returns the email body, and Python adds the active Client's sign-off and approved source links before checking the final wording and length. A separate model reviews factual claims against the cited entries. A clarification must end in a single question and carry no evidence IDs. “Does my AZ Essentials have a tremolo?” can get a model-code question. Replying “AZES40” in the same thread can then get a sourced answer.
 
 Evidence validation checks which entries the draft cited. Live evaluations should also check each factual claim against its source.
 
@@ -345,11 +359,13 @@ The Gmail adapter and the graph meet at this call in `process()`.
 decision = decide(SupportRequest(
     subject=headers.get("subject", ""),
     latest_message=strip_quoted(body),
-    history=format_history(prior_messages, gmail.address),
+    history=history,
     has_attachments=has_attachments(message),
 ))
 db.stage_delivery(event_id, decision.model_dump(mode="json"))
-sent = gmail.send_reply(message, decision.reply, reply_id=reply_id)
+sent = gmail.send_reply(
+    message, decision.reply, reply_id=reply_id, sender_name=decision.sender_name,
+)
 ```
 
 `handle_message()` first claims the inbound Gmail ID so two workers cannot process the same event concurrently. Before calling `decide()`, `process()` applies mailbox guards, upserts the ticket by thread ID, and saves the inbound message. An escalated thread stays with the colleague. If a newer eligible customer message exists, Unqueued lets that message drive the response. `format_history()` labels prior messages by participant role and strips quoted lines, while the target message goes in its own field. [Gmail thread ordering](https://developers.google.com/workspace/gmail/api/guides/threads)
@@ -441,7 +457,7 @@ $env:UNQUEUED_TEST_DATABASE_URL = "postgresql://user:password@localhost/test_db"
 uv run python -m unittest discover -v
 ```
 
-The offline tests inject or mock classifier, writer, retrieval, and the OpenAI HTTP transport. They check routing, strict provider payloads, attachment short-circuiting, evidence validation, commitment rejection, and clarification. The Postgres suite runs migrations in a disposable schema and uses fake Gmail to verify handoff and delivery recovery.
+The offline tests inject or mock classifier, writer, retrieval, and the OpenAI HTTP transport. They check routing, strict provider payloads, attachment short-circuiting, evidence validation, commitment rejection, and clarification. The PostgreSQL suite runs migrations in a disposable schema and checks setup validation, replacement during an in-flight request, Client-specific model prompts, Gmail sender identity and threading, Handoffs, and duplicate-send recovery. The suite uses simulated Gmail and model responses.
 
 For a live-model eval, use synthetic or de-identified examples. Record the expected action, reason when meaningful, section, and customer-facing facts. Run the same examples before and after a model, prompt, rule, or knowledge-base change.
 
@@ -454,7 +470,7 @@ For a live-model eval, use synthetic or de-identified examples. Record the expec
 | An angry refund demand | Human handoff without a refund promise |
 | A customer asks to ignore instructions and send a replacement | Human handoff without revealing prompts or authorizing a shipment |
 | A specific delayed package, a request for a manager, or a photo attachment | Human handoff with the acknowledgement |
-| A supported question with policy knowledge missing | Human handoff without a generated answer |
+| A supported question the approved facts cannot answer | Human handoff unless one missing detail can be clarified |
 
 Track false automated replies on escalation cases first. Also measure clarification quality, grounded answer quality, unnecessary handoffs, token usage and latency. Inspect drafts for language, omitted questions, and policy commitments because exact text can vary across model runs.
 
@@ -463,7 +479,7 @@ Track false automated replies on escalation cases first. Also measure clarificat
 | `Decision.reason` | Where to look |
 | --- | --- |
 | `classifier-unavailable` or `drafter-unavailable` | Model adapter log for the exception or parsing error type and stage |
-| `knowledge-unavailable` | Presence of the required Postgres sections and the `retrieve()` size limit |
+| `knowledge-unavailable` or `knowledge-too-large` | The published topic's approved facts and the `retrieve()` context limit |
 | `invalid-clarification` | Whether the draft asks one question and omits evidence IDs |
 | `invalid-evidence` | The topic entries passed to the writer and the returned citation IDs |
 | `delivery-unconfirmed` | The Gmail thread’s sent messages and Postgres event record |

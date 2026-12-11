@@ -5,9 +5,9 @@ from typing import Literal, NotRequired, TypedDict, cast
 from langgraph.graph import END, START, StateGraph  # pyright: ignore[reportMissingTypeStubs]
 from langgraph.graph.state import CompiledStateGraph  # pyright: ignore[reportMissingTypeStubs]
 
+from app.ai.approval import supported_catalog_reply
 from app.ai.knowledge import KnowledgeEntry, KnowledgeError, retrieve
 from app.ai.openai_models import ModelResponseError, OpenAIModels
-from app.ai.approval import supported_catalog_reply
 from app.ai.rules import SIGN_OFF, acknowledgement, valid_reply
 from app.ai.schemas import Classification, Decision, ReplyDraft, SupportRequest
 from app.client_setup import ClientSetup
@@ -40,7 +40,8 @@ def build_graph(
     draft: Callable[[SupportRequest, Classification, list[KnowledgeEntry]], ReplyDraft],
     get_section: Callable[[str], list[dict[str, str]]],
     *,
-    get_sections: Callable[[tuple[str, ...]], dict[str, list[dict[str, str]]]] | None = None,
+    get_sections: Callable[[tuple[str, ...]], dict[str, list[dict[str, str]]]]
+    | None = None,
     review: Callable[[SupportRequest, str, list[KnowledgeEntry]], bool] | None = None,
     setup: ClientSetup | None = None,
 ):
@@ -75,7 +76,9 @@ def build_graph(
         if classification is None:
             raise ValueError("Classification is required before knowledge retrieval")
         try:
-            entries = retrieve(classification, get_section, get_sections=get_sections, setup=setup)
+            entries = retrieve(
+                classification, get_section, get_sections=get_sections, setup=setup
+            )
         except KnowledgeError as error:
             return {"escalation_reason": str(error)}
         return {"entries": entries}
@@ -84,7 +87,9 @@ def build_graph(
         classification = state.get("classification")
         entries = state.get("entries")
         if classification is None or entries is None:
-            raise ValueError("Classification and knowledge are required before drafting")
+            raise ValueError(
+                "Classification and knowledge are required before drafting"
+            )
         try:
             return {"draft": draft(state["request"], classification, entries)}
         except ModelResponseError:
@@ -128,8 +133,11 @@ def decide_reply(
 
     def escalate(reason: str) -> Decision:
         return Decision(
-            action="escalate", section=section,
-            reply=acknowledgement(language, setup.acknowledgements if setup else None, sign_off),
+            action="escalate",
+            section=section,
+            reply=acknowledgement(
+                language, setup.acknowledgements if setup else None, sign_off
+            ),
             reason=reason,
         )
 
@@ -152,15 +160,24 @@ def decide_reply(
     if last_line.strip().removesuffix(".") in sign_offs:
         body = rest.rstrip()
     reply = f"{body}\n\n{sign_off}"
-    if not valid_reply(reply, language, sign_off) or "://" in body or "www." in body.lower():
+    if (
+        not valid_reply(reply, language, sign_off)
+        or "://" in body
+        or "www." in body.lower()
+    ):
         return escalate("invalid-draft")
     if draft.action == "clarify":
         question_marks = "?？؟"
-        if draft.evidence_ids or not body or body[-1] not in question_marks or sum(
-            body.count(mark) for mark in question_marks
-        ) != 1:
+        if (
+            draft.evidence_ids
+            or not body
+            or body[-1] not in question_marks
+            or sum(body.count(mark) for mark in question_marks) != 1
+        ):
             return escalate("invalid-clarification")
-        return Decision(action="reply", section=section, reply=reply, reason="clarification")
+        return Decision(
+            action="reply", section=section, reply=reply, reason="clarification"
+        )
     if not draft.enough_information:
         return escalate("insufficient-knowledge")
 
@@ -171,7 +188,9 @@ def decide_reply(
     cited_ids = sorted(set(draft.evidence_ids))
     if not cited_ids or not set(cited_ids) <= evidence.keys():
         return escalate("invalid-evidence")
-    if (setup is None or setup.guitar_catalog_compatibility) and not supported_catalog_reply(
+    if (
+        setup is None or setup.guitar_catalog_compatibility
+    ) and not supported_catalog_reply(
         body, classification.model_codes, entries, cited_ids
     ):
         return escalate("unsupported-catalog-claim")
@@ -188,7 +207,10 @@ def decide_reply(
     if not valid_reply(reply, language, sign_off):
         return escalate("invalid-draft")
     return Decision(
-        action="reply", section=section, reply=reply, reason="grounded-reply",
+        action="reply",
+        section=section,
+        reply=reply,
+        reason="grounded-reply",
         evidence_ids=cited_ids,
     )
 
@@ -204,11 +226,17 @@ def build_client_pipeline(setup: ClientSetup):
     return build_graph(
         lambda request: get_models().classify(request, setup=setup),
         lambda request, classification, entries: get_models().draft(
-            request, classification, entries, setup=setup,
+            request,
+            classification,
+            entries,
+            setup=setup,
         ),
         lambda _: [],
         review=lambda request, body, entries: get_models().review(
-            request, body, entries, setup=setup,
+            request,
+            body,
+            entries,
+            setup=setup,
         ),
         setup=setup,
     )
@@ -217,9 +245,12 @@ def build_client_pipeline(setup: ClientSetup):
 def decide(
     request: SupportRequest,
     *,
-    pipeline: CompiledStateGraph[SupportState, None, SupportState, SupportState] | None = None,
+    pipeline: CompiledStateGraph[SupportState, None, SupportState, SupportState]
+    | None = None,
 ) -> Decision:
-    bounded = request.model_copy(update={"history": request.history[-MAX_HISTORY_CHARS:]})
+    bounded = request.model_copy(
+        update={"history": request.history[-MAX_HISTORY_CHARS:]}
+    )
     if pipeline is None:
         from app import db
 
