@@ -225,3 +225,8 @@ def replace_knowledge_base(
             KnowledgeBase.section.in_(managed_sections),
             tuple_(KnowledgeBase.section, KnowledgeBase.title).not_in(keys),
         ))
+
+@contextmanager
+def support_session() -> Iterator[Session]:
+    with _sessions() as session:
+        yield session

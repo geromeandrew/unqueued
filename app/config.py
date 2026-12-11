@@ -11,7 +11,5 @@ class Settings(BaseSettings):
     classifier_model: str = "openai:gpt-4.1-mini"
     agent_model: str = "openai:gpt-4.1"
     poll_interval_seconds: int = 60
-    dashboard_username: str = "admin"
-    dashboard_password: str = ""
 
 settings = Settings()  # pyright: ignore[reportCallIssue]

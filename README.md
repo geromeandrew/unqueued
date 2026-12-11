@@ -46,7 +46,47 @@ To process email, configure a dedicated test inbox and start the worker:
 uv run python -m app.poller
 ```
 
-The worker can send real replies. The FastAPI app provides a health endpoint and does not need to run for the poller.
+The worker can send real replies. FastAPI provides the Operator dashboard and a health endpoint. The worker can run on its own.
+
+### Run the Operator dashboard locally
+
+Use Node.js 22, Docker, and the Supabase CLI. Start the local Auth stack without PostgREST:
+
+```powershell
+supabase start -x realtime,storage-api,imgproxy,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+```
+
+Use an explicitly provisioned, confirmed Supabase email user. Self-signup is disabled. To provision another local Operator, use the Supabase Auth Admin API with the local server-side key, and copy the returned user ID. Keep the server-side key out of frontend settings. For a hosted Supabase project, disable self-signup and the Supabase Data API for Unqueued's tables before connecting the dashboard.
+
+Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in the backend `.env` using the local API URL and publishable key or legacy anon key. Set `DASHBOARD_OPERATOR_IDS` to a JSON array of provisioned user IDs. Set `DATABASE_URL` to the database whose support records you want to inspect.
+
+Copy `dashboard/.env.example` to `dashboard/.env` and fill in the same URL and publishable key. `VITE_LOCAL_ADMIN_EMAIL` enables the `admin` alias for that email when Supabase Auth runs on loopback. Use each Operator's full email for other accounts.
+
+From the repository root, apply migrations and start FastAPI:
+
+```powershell
+uv run alembic upgrade head
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, run the following from the repository root and open the URL printed by Vite:
+
+```powershell
+cd dashboard
+npm ci
+npm run dev
+```
+
+To verify the built dashboard, run `npm run build` from the dashboard directory, restart FastAPI, and open `http://127.0.0.1:8000`.
+
+For synthetic support history, create an empty disposable PostgreSQL database, set `DATABASE_URL` to it, apply migrations, and run:
+
+```powershell
+$env:UNQUEUED_DASHBOARD_DEMO_DATABASE_URL = $env:DATABASE_URL
+uv run python -m scripts.seed_dashboard_demo
+```
+
+Point FastAPI at that database for both walkthroughs. Sign in, find **Return request** on the second page or by Customer email, and inspect its messages and proposed action. In Events, inspect the skipped and failed records, then use **Open Ticket** on the processed Event. Use **Refresh** after changing a fixture record. The fixture walkthrough runs without starting the Gmail worker.
 
 ## Tests and documentation
 

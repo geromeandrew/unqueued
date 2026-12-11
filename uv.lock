@@ -2703,6 +2703,7 @@ dependencies = [
     { name = "fastapi", extra = ["standard"] },
     { name = "google-api-python-client" },
     { name = "google-auth" },
+    { name = "httpx" },
     { name = "langchain-core" },
     { name = "langchain-openai" },
     { name = "langgraph" },
@@ -2717,7 +2718,6 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "google-auth-oauthlib" },
-    { name = "httpx" },
     { name = "ipykernel" },
     { name = "nest-asyncio" },
     { name = "pydantic-evals" },
@@ -2729,6 +2729,7 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.165.2" },
     { name = "google-api-python-client", specifier = ">=2.203.0" },
     { name = "google-auth", specifier = ">=2.63.3" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "langchain-core", specifier = ">=1,<2" },
     { name = "langchain-openai", specifier = ">=1,<2" },
     { name = "langgraph", specifier = ">=1,<2" },
@@ -2743,7 +2744,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "google-auth-oauthlib", specifier = ">=1.5.0" },
-    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "ipykernel", specifier = ">=7.4.0" },
     { name = "nest-asyncio", specifier = ">=1.6.0" },
     { name = "pydantic-evals", specifier = ">=2.79.0" },
