@@ -88,6 +88,8 @@ uv run python -m scripts.seed_dashboard_demo
 
 Point FastAPI at that database for both walkthroughs. Sign in, find **Return request** on the second page or by Customer email, and inspect its messages and proposed action. In Events, inspect the skipped and failed records, then use **Open Ticket** on the processed Event. Use **Refresh** after changing a fixture record. The fixture walkthrough runs without starting the Gmail worker.
 
+For the authorization checks, request a dashboard data endpoint after signing out and expect HTTP 401. Sign in with a second provisioned account outside the allowlist and expect HTTP 403. Verify that the Supabase Data API cannot return the fixture records. To exercise session refresh, let an access token expire while the browser session is active, then refresh the view and verify that it can still read records.
+
 ## Tests and documentation
 
 Run the offline AI pipeline tests with:

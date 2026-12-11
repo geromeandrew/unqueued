@@ -5,6 +5,7 @@ import { useEffect, useState } from "react"
 import type { FormEvent, ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { Button } from "./button"
+import { Badge as StatusBadge } from "./components/ui/badge"
 import "./style.css"
 
 const { VITE_SUPABASE_URL: authUrl, VITE_SUPABASE_PUBLISHABLE_KEY: authKey,
@@ -25,7 +26,8 @@ type TicketDetail = Ticket & {
   proposed_action: string | null
   messages: { id: string; direction: "in" | "out"; from_address: string; body: string; created_at: string }[]
 }
-type EventStatus = "processing" | "processed" | "skipped" | "failed"
+const eventStatuses = ["processing", "processed", "skipped", "failed"] as const
+type EventStatus = typeof eventStatuses[number]
 type SupportEvent = {
   id: string
   ticket_id: string | null
@@ -42,10 +44,9 @@ const labels = {
   processing: "Processing", processed: "Processed", skipped: "Skipped", failed: "Failed",
 }
 type Status = keyof typeof labels
-const eventStatuses = ["processing", "processed", "skipped", "failed"] as const
 
 function Badge({ status }: { status: Status }) {
-  return <span className={`badge ${status}`}>{labels[status]}</span>
+  return <StatusBadge className={`badge ${status}`}>{labels[status]}</StatusBadge>
 }
 
 function DateLabel({ value }: { value: string }) {
@@ -136,6 +137,8 @@ function TicketInspector({ id, token, revision, onClose }: {
       <Badge status={ticket.status} />
       <h2>{ticket.subject || "(No subject)"}</h2>
       <p className="muted">{ticket.customer_email}</p>
+      {ticket.status === "answered" && <p className="muted">Unqueued sent a reply. It may have asked for clarification.</p>}
+      {ticket.status === "escalated" && <p className="muted">Unqueued recorded a Handoff. Check Gmail for any follow-up.</p>}
       {ticket.proposed_action && <section className="proposed"><h3>Proposed action</h3><p>{ticket.proposed_action}</p></section>}
       <h3>Recorded messages</h3>
       <p className="muted">For the full conversation and human follow-up, use Gmail.</p>

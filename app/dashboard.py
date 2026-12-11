@@ -1,4 +1,3 @@
-from collections.abc import Iterator
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -7,10 +6,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic_settings import BaseSettings
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
-
-from app.models import Event, Message, Ticket
+from app.models import Ticket
 
 load_dotenv()
 
@@ -57,15 +53,7 @@ def require_operator(
         raise HTTPException(403, "Operator access required")
 
 
-def support_session() -> Iterator[Session]:
-    from app.db import support_session as open_session
-
-    with open_session() as session:
-        yield session
-
-
 router = APIRouter(prefix="/api/dashboard", dependencies=[Depends(require_operator)])
-SupportSession = Annotated[Session, Depends(support_session)]
 TicketId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 EventStatus = Literal["processing", "processed", "skipped", "failed"]
 
@@ -82,33 +70,24 @@ def ticket_summary(ticket: Ticket) -> dict:
 
 @router.get("/tickets")
 def tickets(
-    session: SupportSession,
     q: Annotated[str, Query(max_length=200)] = "",
     handed_off: bool = False,
     page: Annotated[int, Query(ge=1, le=100_000)] = 1,
 ):
-    page_size = 25
-    statement = select(Ticket)
-    if q.strip():
-        term = q.strip()
-        statement = statement.where(or_(
-            Ticket.subject.icontains(term, autoescape=True),
-            Ticket.customer_email.icontains(term, autoescape=True),
-        ))
-    if handed_off:
-        statement = statement.where(Ticket.status == "escalated")
-    rows = session.scalars(statement.order_by(Ticket.updated_at.desc(), Ticket.id.desc())
-                           .offset((page - 1) * page_size).limit(page_size + 1)).all()
-    return {"items": [ticket_summary(ticket) for ticket in rows[:page_size]], "has_next": len(rows) > page_size}
+    from app.db import list_dashboard_tickets
+
+    rows, has_next = list_dashboard_tickets(q, handed_off, page)
+    return {"items": [ticket_summary(ticket) for ticket in rows], "has_next": has_next}
 
 
 @router.get("/tickets/{ticket_id}")
-def ticket_detail(ticket_id: TicketId, session: SupportSession):
-    ticket = session.get(Ticket, ticket_id)
-    if ticket is None:
+def ticket_detail(ticket_id: TicketId):
+    from app.db import get_dashboard_ticket
+
+    detail = get_dashboard_ticket(ticket_id)
+    if detail is None:
         raise HTTPException(404, "Ticket not found")
-    messages = session.scalars(select(Message).where(Message.ticket_id == ticket_id)
-                               .order_by(Message.created_at, Message.id))
+    ticket, messages = detail
     return {
         **ticket_summary(ticket),
         "proposed_action": ticket.proposed_action,
@@ -121,12 +100,9 @@ def ticket_detail(ticket_id: TicketId, session: SupportSession):
 
 
 @router.get("/events")
-def events(session: SupportSession, status: EventStatus | None = None):
-    statement = select(Event, Message.ticket_id).outerjoin(
-        Message, Message.gmail_message_id == Event.gmail_message_id,
-    )
-    if status:
-        statement = statement.where(Event.status == status)
+def events(status: EventStatus | None = None):
+    from app.db import list_dashboard_events
+
     return [
         {
             "id": str(event.id),
@@ -137,5 +113,5 @@ def events(session: SupportSession, status: EventStatus | None = None):
             "action": (event.result or {}).get("action"),
             "reason": (event.result or {}).get("reason"),
         }
-        for event, ticket_id in session.execute(statement.order_by(Event.created_at.desc(), Event.id.desc()).limit(100))
+        for event, ticket_id in list_dashboard_events(status)
     ]
