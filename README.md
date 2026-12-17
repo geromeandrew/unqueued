@@ -58,7 +58,7 @@ From the repository root, apply migrations and start FastAPI:
 
 ```powershell
 uv run alembic upgrade head
-uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8010
 ```
 
 In a second terminal, run the following from the repository root and open the URL printed by Vite:
@@ -69,7 +69,7 @@ npm ci
 npm run dev
 ```
 
-To verify the built dashboard, run `npm run build` from the dashboard directory, restart FastAPI, and open `http://127.0.0.1:8000`.
+To verify the built dashboard, run `npm run build` from the dashboard directory, restart FastAPI, and open `http://127.0.0.1:8010`.
 
 For synthetic support history, create an empty disposable PostgreSQL database, set `DATABASE_URL` to it, apply migrations, and run:
 
