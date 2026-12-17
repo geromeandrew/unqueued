@@ -46,7 +46,41 @@ To process email, configure a dedicated test inbox and start the worker:
 uv run python -m app.poller
 ```
 
-The worker can send real replies. The FastAPI app provides a health endpoint and does not need to run for the poller.
+The worker can send real replies. FastAPI provides the Operator dashboard and a health endpoint. The worker can run on its own.
+
+### Run the Operator dashboard locally
+
+Use Node.js 22 and a hosted Supabase project. In the root `.env`, set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` to the project's URL and publishable key or legacy anon key. The backend reads these values at startup, and Vite reads them when it starts or builds the dashboard. Restart both after changing them. Do not put a server-side key in frontend settings.
+
+Use an explicitly provisioned, confirmed Supabase email user. Disable self-signup and the Supabase Data API for Unqueued's tables in the hosted project. Create Operators through the Supabase Auth Admin API or the Supabase dashboard. Set `DASHBOARD_OPERATOR_IDS` in the root `.env` to a JSON array of permitted user IDs. Set `DATABASE_URL` to the database whose support records you want to inspect.
+
+From the repository root, apply migrations and start FastAPI:
+
+```powershell
+uv run alembic upgrade head
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, run the following from the repository root and open the URL printed by Vite:
+
+```powershell
+cd dashboard
+npm ci
+npm run dev
+```
+
+To verify the built dashboard, run `npm run build` from the dashboard directory, restart FastAPI, and open `http://127.0.0.1:8000`.
+
+For synthetic support history, create an empty disposable PostgreSQL database, set `DATABASE_URL` to it, apply migrations, and run:
+
+```powershell
+$env:UNQUEUED_DASHBOARD_DEMO_DATABASE_URL = $env:DATABASE_URL
+uv run python -m scripts.seed_dashboard_demo
+```
+
+Point FastAPI at that database for both walkthroughs. Sign in, find **Return request** on the second page or by Customer email, and inspect its messages and proposed action. In Events, inspect the skipped and failed records, then use **Open Ticket** on the processed Event. Use **Refresh** after changing a fixture record. The fixture walkthrough runs without starting the Gmail worker.
+
+For the authorization checks, request a dashboard data endpoint after signing out and expect HTTP 401. Sign in with a second provisioned account outside the allowlist and expect HTTP 403. Verify that the Supabase Data API cannot return the fixture records. To exercise session refresh, let an access token expire while the browser session is active, then refresh the view and verify that it can still read records.
 
 ## Tests and documentation
 

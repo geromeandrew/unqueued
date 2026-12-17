@@ -2,7 +2,7 @@ from typing import Any
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, delete, event, func, select, tuple_, update
+from sqlalchemy import create_engine, delete, event, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
@@ -225,3 +225,42 @@ def replace_knowledge_base(
             KnowledgeBase.section.in_(managed_sections),
             tuple_(KnowledgeBase.section, KnowledgeBase.title).not_in(keys),
         ))
+
+
+def list_dashboard_tickets(q: str, handed_off: bool, page: int) -> tuple[list[Ticket], bool]:
+    page_size = 25
+    statement = select(Ticket)
+    if q.strip():
+        term = q.strip()
+        statement = statement.where(or_(
+            Ticket.subject.icontains(term, autoescape=True),
+            Ticket.customer_email.icontains(term, autoescape=True),
+        ))
+    if handed_off:
+        statement = statement.where(Ticket.status == "escalated")
+    statement = statement.order_by(Ticket.updated_at.desc(), Ticket.id.desc())
+    with _sessions() as session:
+        rows = list(session.scalars(statement.offset((page - 1) * page_size).limit(page_size + 1)))
+    return rows[:page_size], len(rows) > page_size
+
+
+def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message]] | None:
+    with _sessions() as session:
+        ticket = session.get(Ticket, ticket_id)
+        if ticket is None:
+            return None
+        messages = list(session.scalars(
+            select(Message).where(Message.ticket_id == ticket_id).order_by(Message.created_at, Message.id)
+        ))
+    return ticket, messages
+
+
+def list_dashboard_events(status: str | None) -> list[tuple[Event, int | None]]:
+    statement = select(Event, Message.ticket_id).outerjoin(
+        Message, Message.gmail_message_id == Event.gmail_message_id,
+    )
+    if status:
+        statement = statement.where(Event.status == status)
+    statement = statement.order_by(Event.created_at.desc(), Event.id.desc()).limit(100)
+    with _sessions() as session:
+        return [(event, ticket_id) for event, ticket_id in session.execute(statement)]

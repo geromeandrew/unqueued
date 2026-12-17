@@ -148,6 +148,41 @@ class EventPersistenceTests(unittest.TestCase):
 
 
 class TicketPersistenceTests(unittest.TestCase):
+    def test_operator_reads_ticket_and_related_event_without_raw_error(self):
+        from fastapi.testclient import TestClient
+
+        from app.dashboard import settings
+        from app.main import app
+
+        operator = uuid4()
+        message_id = f"dashboard-{uuid4()}"
+        customer = f"{uuid4()}@example.com"
+        ticket_id = db.upsert_ticket(message_id, customer, "Exchange request")
+        db.update_ticket(ticket_id, "escalated", proposed_action="exchange")
+        db.save_message(ticket_id, message_id, "in", customer, "Can I exchange it?")
+        event = db.start_event(message_id)
+        db.fail_event(event["id"], "Diagnostic for worker logs")
+        headers = {"Authorization": "Bearer example-token"}
+
+        with (
+            patch.object(settings, "supabase_url", "https://auth.example.com"),
+            patch.object(settings, "supabase_publishable_key", "publishable"),
+            patch.object(settings, "dashboard_operator_ids", frozenset({operator})),
+            patch("app.dashboard.httpx.get", return_value=httpx.Response(200, json={"id": str(operator)})),
+            TestClient(app) as client,
+        ):
+            listing = client.get("/api/dashboard/tickets", params={"q": customer, "handed_off": True},
+                                 headers=headers)
+            self.assertEqual(listing.status_code, 200)
+            self.assertEqual([ticket["id"] for ticket in listing.json()["items"]], [str(ticket_id)])
+            detail = client.get(f"/api/dashboard/tickets/{ticket_id}", headers=headers).json()
+            self.assertEqual(detail["proposed_action"], "exchange")
+            self.assertEqual([message["body"] for message in detail["messages"]], ["Can I exchange it?"])
+            events = client.get("/api/dashboard/events", params={"status": "failed"}, headers=headers).json()
+            linked_event = next(item for item in events if item["id"] == str(event["id"]))
+            self.assertEqual(linked_event["ticket_id"], str(ticket_id))
+            self.assertNotIn("Diagnostic for worker logs", json.dumps(linked_event))
+
     def test_thread_conflict_preserves_sender_and_subject_and_refreshes_timestamp(self):
         thread_id = uuid4().hex
         ticket_id = db.upsert_ticket(thread_id, "first@example.test", "Original subject")
