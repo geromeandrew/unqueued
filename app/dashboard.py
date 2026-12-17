@@ -14,7 +14,6 @@ load_dotenv()
 class DashboardSettings(BaseSettings):
     supabase_url: str = ""
     supabase_publishable_key: str = ""
-    dashboard_operator_ids: frozenset[UUID] = frozenset()
 
 
 settings = DashboardSettings()
@@ -27,7 +26,7 @@ def require_operator(
     unauthorized = HTTPException(401, "Sign in required", headers={"WWW-Authenticate": "Bearer"})
     if credentials is None:
         raise unauthorized
-    if not (settings.supabase_url and settings.supabase_publishable_key and settings.dashboard_operator_ids):
+    if not (settings.supabase_url and settings.supabase_publishable_key):
         raise HTTPException(503, "Dashboard authentication is not configured")
     try:
         response = httpx.get(
@@ -46,10 +45,10 @@ def require_operator(
         raise HTTPException(503, "Authentication service unavailable")
     try:
         user = response.json()
-        user_id = UUID(user["id"])
+        UUID(user["id"])
     except (KeyError, TypeError, ValueError, AttributeError):
         raise HTTPException(503, "Authentication service returned an invalid response") from None
-    if user.get("is_anonymous") or user_id not in settings.dashboard_operator_ids:
+    if user.get("is_anonymous"):
         raise HTTPException(403, "Operator access required")
 
 
