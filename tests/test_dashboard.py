@@ -17,17 +17,19 @@ class DashboardAccessTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 401)
                 self.assertEqual(response.headers["cache-control"], "no-store")
 
-    def test_authentication_does_not_grant_operator_access_by_itself(self):
-        operator = UUID(int=1)
+    def test_signed_in_users_have_operator_access(self):
+        user = {"id": str(UUID(int=1)), "is_anonymous": False}
         with (
             patch.object(settings, "supabase_url", "https://auth.example.com"),
             patch.object(settings, "supabase_publishable_key", "publishable"),
-            patch.object(settings, "dashboard_operator_ids", frozenset({operator})),
             patch("app.dashboard.httpx.get") as auth_service,
+            patch("app.db.list_dashboard_tickets", return_value=([], False)),
             TestClient(app) as client,
         ):
             headers = {"Authorization": "Bearer test-token"}
-            auth_service.return_value = httpx.Response(200, json={"id": str(UUID(int=2))})
+            auth_service.return_value = httpx.Response(200, json=user)
+            self.assertEqual(client.get("/api/dashboard/tickets", headers=headers).status_code, 200)
+            auth_service.return_value = httpx.Response(200, json={**user, "is_anonymous": True})
             self.assertEqual(client.get("/api/dashboard/tickets", headers=headers).status_code, 403)
             auth_service.return_value = httpx.Response(401)
             self.assertEqual(client.get("/api/dashboard/tickets", headers=headers).status_code, 401)

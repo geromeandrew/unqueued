@@ -52,7 +52,7 @@ The worker can send real replies. FastAPI provides the Operator dashboard and a 
 
 Use Node.js 22 and a hosted Supabase project. In the root `.env`, set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` to the project's URL and publishable key or legacy anon key. The backend reads these values at startup, and Vite reads them when it starts or builds the dashboard. Restart both after changing them. Do not put a server-side key in frontend settings.
 
-Use an explicitly provisioned, confirmed Supabase email user. Disable self-signup and the Supabase Data API for Unqueued's tables in the hosted project. Create Operators through the Supabase Auth Admin API or the Supabase dashboard. Set `DASHBOARD_OPERATOR_IDS` in the root `.env` to a JSON array of permitted user IDs. Set `DATABASE_URL` to the database whose support records you want to inspect.
+Every permanent user in the project's Supabase Auth can access the Operator dashboard after signing in. Create accounts for Operators through the Supabase Auth Admin API or under **Authentication > Users**. Disable self-signup, anonymous sign-ins, and the Supabase Data API for Unqueued's tables in the hosted project. Set `DATABASE_URL` to the database whose support records you want to inspect.
 
 From the repository root, apply migrations and start FastAPI:
 
@@ -80,7 +80,7 @@ uv run python -m scripts.seed_dashboard_demo
 
 Point FastAPI at that database for both walkthroughs. Sign in, find **Return request** on the second page or by Customer email, and inspect its messages and proposed action. In Events, inspect the skipped and failed records, then use **Open Ticket** on the processed Event. Use **Refresh** after changing a fixture record. The fixture walkthrough runs without starting the Gmail worker.
 
-For the authorization checks, request a dashboard data endpoint after signing out and expect HTTP 401. Sign in with a second provisioned account outside the allowlist and expect HTTP 403. Verify that the Supabase Data API cannot return the fixture records. To exercise session refresh, let an access token expire while the browser session is active, then refresh the view and verify that it can still read records.
+For the authorization checks, request a dashboard data endpoint after signing out and expect HTTP 401. Sign in with a provisioned Supabase Auth account and expect HTTP 200. Verify that the Supabase Data API cannot return the fixture records. To exercise session refresh, let an access token expire while the browser session is active, then refresh the view and verify that it can still read records.
 
 ## Tests and documentation
 

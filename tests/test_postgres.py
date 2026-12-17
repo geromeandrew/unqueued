@@ -167,8 +167,12 @@ class TicketPersistenceTests(unittest.TestCase):
         with (
             patch.object(settings, "supabase_url", "https://auth.example.com"),
             patch.object(settings, "supabase_publishable_key", "publishable"),
-            patch.object(settings, "dashboard_operator_ids", frozenset({operator})),
-            patch("app.dashboard.httpx.get", return_value=httpx.Response(200, json={"id": str(operator)})),
+            patch(
+                "app.dashboard.httpx.get",
+                return_value=httpx.Response(
+                    200, json={"id": str(operator), "is_anonymous": False}
+                ),
+            ),
             TestClient(app) as client,
         ):
             listing = client.get("/api/dashboard/tickets", params={"q": customer, "handed_off": True},
