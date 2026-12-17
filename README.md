@@ -50,17 +50,9 @@ The worker can send real replies. FastAPI provides the Operator dashboard and a 
 
 ### Run the Operator dashboard locally
 
-Use Node.js 22, Docker, and the Supabase CLI. Start the local Auth stack without PostgREST:
+Use Node.js 22 and a hosted Supabase project. In the root `.env`, set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` to the project's URL and publishable key or legacy anon key. The backend reads these values at startup, and Vite reads them when it starts or builds the dashboard. Restart both after changing them. Do not put a server-side key in frontend settings.
 
-```powershell
-supabase start -x realtime,storage-api,imgproxy,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
-```
-
-Use an explicitly provisioned, confirmed Supabase email user. Self-signup is disabled. To provision another local Operator, use the Supabase Auth Admin API with the local server-side key, and copy the returned user ID. Keep the server-side key out of frontend settings. For a hosted Supabase project, disable self-signup and the Supabase Data API for Unqueued's tables before connecting the dashboard.
-
-Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in the backend `.env` using the local API URL and publishable key or legacy anon key. Set `DASHBOARD_OPERATOR_IDS` to a JSON array of provisioned user IDs. Set `DATABASE_URL` to the database whose support records you want to inspect.
-
-Copy `dashboard/.env.example` to `dashboard/.env` and fill in the same URL and publishable key. `VITE_LOCAL_ADMIN_EMAIL` enables the `admin` alias for that email when Supabase Auth runs on loopback. Use each Operator's full email for other accounts.
+Use an explicitly provisioned, confirmed Supabase email user. Disable self-signup and the Supabase Data API for Unqueued's tables in the hosted project. Create Operators through the Supabase Auth Admin API or the Supabase dashboard. Set `DASHBOARD_OPERATOR_IDS` in the root `.env` to a JSON array of permitted user IDs. Set `DATABASE_URL` to the database whose support records you want to inspect.
 
 From the repository root, apply migrations and start FastAPI:
 

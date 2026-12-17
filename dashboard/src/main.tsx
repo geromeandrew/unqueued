@@ -8,12 +8,11 @@ import { Button } from "./button"
 import { Badge as StatusBadge } from "./components/ui/badge"
 import "./style.css"
 
-const { VITE_SUPABASE_URL: authUrl, VITE_SUPABASE_PUBLISHABLE_KEY: authKey,
-  VITE_LOCAL_ADMIN_EMAIL: localEmail } = import.meta.env
+const authUrl = import.meta.env.VITE_SUPABASE_URL
+const authKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
 const auth = authUrl && authKey ? createClient(authUrl, authKey, {
   auth: { storage: window.sessionStorage, detectSessionInUrl: false },
 }) : null
-const localAlias = authUrl && ["localhost", "127.0.0.1", "[::1]"].includes(new URL(authUrl).hostname)
 
 type Ticket = {
   id: string
@@ -103,7 +102,7 @@ function Login() {
     setError("")
     try {
       const { error } = await auth.auth.signInWithPassword({
-        email: localAlias && localEmail && login === "admin" ? localEmail : login,
+        email: login,
         password: String(form.get("password")),
       })
       if (error) setError("Sign-in failed. Check your credentials and try again.")
@@ -117,7 +116,7 @@ function Login() {
     <div className="brand"><Inbox size={22} /> Unqueued</div>
     <h1>Operator sign-in</h1>
     <form onSubmit={signIn}>
-      <label htmlFor="login">{localAlias && localEmail ? "Email or local username" : "Email"}</label>
+      <label htmlFor="login">Email</label>
       <input id="login" name="login" autoComplete="username" required />
       <label htmlFor="password">Password</label>
       <input id="password" name="password" type="password" autoComplete="current-password" required />

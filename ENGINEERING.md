@@ -191,10 +191,6 @@ the migration locally with `uv run alembic upgrade head` and commit it with the
 model changes. For deployment, run `uv run alembic upgrade head` against the
 target database.
 
-`supabase start` can still run the local Supabase stack. After a local Supabase
-database reset, run Alembic against the local database to recreate Unqueued's
-tables.
-
 ---
 
 # Mastering the Unqueued AI pipeline
