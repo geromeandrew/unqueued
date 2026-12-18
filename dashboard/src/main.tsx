@@ -39,8 +39,10 @@ type SupportEvent = {
   created_at: string
   action: string | null
   reason: string | null
+  failure_explanation?: string
 }
 type TicketPage = { items: Ticket[]; has_next: boolean; counts: Record<"all" | "answered" | "escalated", number> }
+type EventPage = { items: SupportEvent[]; has_next: boolean }
 
 const labels = {
   open: "Open", answered: "Replied", escalated: "Handed off",
@@ -180,14 +182,17 @@ function TicketInspector({ result, onClose }: {
 
 const ticketStatuses = ["open", "answered", "escalated"] as const
 type TicketFilters = { search: string; status: Ticket["status"] | ""; from: string; through: string }
+type EventView = { status: EventStatus | ""; from: string; through: string; page: number; selected: string | null }
 type WorkspaceState = {
   view: "tickets" | "events"
   filters: TicketFilters
   page: number
   selected: string | null
   scroll: number
+  events?: EventView
 }
 
+const initialEvents: EventView = { status: "", from: "", through: "", page: 1, selected: null }
 const emptyFilters: TicketFilters = { search: "", status: "", from: "", through: "" }
 const initialWorkspace: WorkspaceState = { view: "tickets", filters: emptyFilters, page: 1, selected: null, scroll: 0 }
 
@@ -314,40 +319,73 @@ function Tickets({ token, state, navigate }: {
   </div></>
 }
 
-function Events({ token, revision, openTicket }: {
-  token: string; revision: number; openTicket: (id: string) => void
+function Events({ token, state, navigate, openTicket }: {
+  token: string; state: EventView; navigate: (state: EventView) => void; openTicket: (id: string) => void
 }) {
-  const [filter, setFilter] = useState("")
-  const [selected, setSelected] = useState<string | null>(null)
-  const result = useRecords<SupportEvent[]>(filter ? `events?status=${filter}` : "events", token, revision)
+  const { status, from, through, page, selected } = state
+  const [revision, setRevision] = useState(0)
+  const inspector = useRef<HTMLElement>(null)
+  const query = new URLSearchParams({ page: String(page) })
+  if (status) query.set("status", status)
+  if (from) query.set("created_from", localDateBoundary(from))
+  if (through) query.set("created_before", localDateBoundary(through, 1))
+  const result = useRecords<EventPage>(`events?${query}`, token, revision)
+  const detail = result?.data?.items.find(event => event.id === selected)
+  const detailId = detail?.id
+
+  useEffect(() => {
+    if (detailId) inspector.current?.focus()
+  }, [detailId])
+
+  function applyFilters(filters: Partial<Pick<EventView, "status" | "from" | "through">>) {
+    navigate({ ...state, ...filters, page: 1, selected: null })
+  }
+
   return <>
-    <div className="filters"><label htmlFor="event-status">Status</label>
-      <select id="event-status" value={filter} onChange={event => { setFilter(event.target.value); setSelected(null) }}>
-        <option value="">All statuses</option>
-        {eventStatuses.map(status => <option key={status} value={status}>{labels[status]}</option>)}
-      </select></div>
-    <Results result={result}>{events => {
-      const detail = events.find(event => event.id === selected)
-      return <div className="workspace">
-        <div className="records">
-          <div className="table-wrap"><table><thead><tr><th>Event</th><th>Status</th><th>Attempts</th><th>Received</th></tr></thead>
-            <tbody>{events.map(event => <tr key={event.id} data-selected={selected === event.id}>
-              <td><button className="record-link" aria-pressed={selected === event.id} onClick={() => setSelected(event.id)}>Event {event.id}</button></td>
-              <td><Badge status={event.status} /></td><td>{event.attempts}</td><td><DateLabel value={event.created_at} /></td>
-            </tr>)}</tbody></table></div>
-          {!events.length && <p className="notice">No matching Events.</p>}
-        </div>
-        {detail && <aside className="inspector" aria-label="Event details">
-          <div className="inspector-top"><Button variant="outline" onClick={() => setSelected(null)}>Close details</Button></div>
-          <Badge status={detail.status} /><h2>Event {detail.id}</h2>
-          <dl><dt>Received</dt><dd><DateLabel value={detail.created_at} /></dd><dt>Attempts</dt><dd>{detail.attempts}</dd>
-            {detail.action && <><dt>Outcome</dt><dd>{detail.action}</dd></>}
-            {detail.reason && <><dt>Reason</dt><dd>{detail.reason}</dd></>}
-          </dl>
-          {detail.ticket_id && <Button onClick={() => openTicket(detail.ticket_id!)}>Open Ticket</Button>}
-        </aside>}
+    <div className="view-heading">
+      <h1>Events</h1>
+      <div className="refresh">
+        {result?.updatedAt && <span className="muted">Last updated <DateLabel value={result.updatedAt} /></span>}
+        <Button variant="outline" disabled={result?.pending} onClick={() => setRevision(current => current + 1)}>
+          <RefreshCw size={15} /> {result?.pending ? "Refreshing" : result?.error ? "Retry" : "Refresh"}
+        </Button>
       </div>
-    }}</Results>
+    </div>
+    <div className="filters">
+      <label>Status <select value={status} onChange={event => applyFilters({ status: event.target.value as EventView["status"] })}>
+        <option value="">All statuses</option>
+        {eventStatuses.map(value => <option key={value} value={value}>{labels[value]}</option>)}
+      </select></label>
+      <label>Recorded from <input type="date" value={from} onChange={event => applyFilters({ from: event.target.value })} /></label>
+      <label>Through <input type="date" value={through} onChange={event => applyFilters({ through: event.target.value })} /></label>
+      <Button variant="outline" aria-pressed={status === "failed"} onClick={() => applyFilters({ status: "failed" })}>Failed</Button>
+      <Button variant="outline" onClick={() => navigate(initialEvents)}>Clear filters</Button>
+    </div>
+    <Results result={result}>{data => <div className="workspace event-workspace" data-detail={Boolean(detail)}>
+      <div className="records">
+        <div className="table-wrap"><table><thead><tr><th>Event</th><th>Status</th><th>Attempts</th><th>First recorded</th></tr></thead>
+          <tbody>{data.items.map(event => <tr key={event.id} data-selected={selected === event.id}>
+            <td><button className="record-link" aria-pressed={selected === event.id} onClick={() => navigate({ ...state, selected: event.id })}>Event {event.id}</button></td>
+            <td><Badge status={event.status} /></td><td>{event.attempts}</td><td><DateLabel value={event.created_at} /></td>
+          </tr>)}</tbody></table></div>
+        {!data.items.length && <p className="notice">No matching Events.</p>}
+        <div className="pagination">
+          <Button variant="outline" disabled={page === 1} onClick={() => navigate({ ...state, page: page - 1, selected: null })}><ArrowLeft size={15} /> Previous</Button>
+          <span>Page {page}</span>
+          <Button variant="outline" disabled={!data.has_next} onClick={() => navigate({ ...state, page: page + 1, selected: null })}>Next <ArrowRight size={15} /></Button>
+        </div>
+      </div>
+      {detail && <aside className="inspector event-detail" aria-label="Event details" ref={inspector} tabIndex={-1}>
+        <div className="inspector-top"><Button variant="outline" onClick={() => navigate({ ...state, selected: null })}>Close details</Button></div>
+        <Badge status={detail.status} /><h2>Event {detail.id}</h2>
+        <dl><dt>First recorded</dt><dd><DateLabel value={detail.created_at} /></dd><dt>Attempts</dt><dd>{detail.attempts}</dd>
+          {detail.action && <><dt>Outcome</dt><dd>{detail.action}</dd></>}
+          {detail.reason && <><dt>Reason</dt><dd>{detail.reason}</dd></>}
+          {detail.failure_explanation && <><dt>Failure</dt><dd>{detail.failure_explanation}</dd></>}
+        </dl>
+        {detail.ticket_id && <Button onClick={() => openTicket(detail.ticket_id!)}>Open Ticket</Button>}
+      </aside>}
+    </div>}</Results>
   </>
 }
 
@@ -397,7 +435,6 @@ function Dashboard({ session }: { session: Session }) {
     window.history.pushState({ ...window.history.state, unqueued: { operator, workspace: next } }, "")
     setWorkspace(next)
   }
-  const [revision, setRevision] = useState(0)
   const [signOutError, setSignOutError] = useState(false)
   async function signOut() {
     try {
@@ -427,13 +464,10 @@ function Dashboard({ session }: { session: Session }) {
       {signOutError && <p className="error" role="alert">Could not sign out. Try again.</p>}
       {view === "tickets"
         ? <Tickets token={session.access_token} state={workspace} navigate={navigate} />
-        : <>
-          <div className="view-heading"><h1>Events</h1>
-            <Button variant="outline" onClick={() => setRevision(current => current + 1)}><RefreshCw size={15} /> Refresh</Button>
-          </div>
-          <Events token={session.access_token} revision={revision}
+        : <Events token={session.access_token} state={workspace.events ?? initialEvents}
+            navigate={events => navigate({ ...workspace, events })}
             openTicket={id => navigate({ ...workspace, view: "tickets", selected: id })} />
-        </>}
+      }
     </main>
   </div>
 }

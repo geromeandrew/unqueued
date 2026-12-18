@@ -115,10 +115,18 @@ def ticket_detail(ticket_id: TicketId):
 
 
 @router.get("/events")
-def events(status: EventStatus | None = None):
+def events(
+    status: EventStatus | None = None,
+    page: Annotated[int, Query(ge=1, le=100_000)] | None = None,
+    created_from: AwareDatetime | None = None,
+    created_before: AwareDatetime | None = None,
+):
     from app.db import list_dashboard_events
 
-    return [
+    rows, has_next = list_dashboard_events(
+        status, page=page, created_from=created_from, created_before=created_before,
+    )
+    items = [
         {
             "id": str(event.id),
             "ticket_id": str(ticket_id) if ticket_id is not None else None,
@@ -128,5 +136,11 @@ def events(status: EventStatus | None = None):
             "action": (event.result or {}).get("action"),
             "reason": (event.result or {}).get("reason"),
         }
-        for event, ticket_id in list_dashboard_events(status)
+        for event, ticket_id in rows
     ]
+    if page is None:
+        return items
+    for item in items:
+        if item["status"] == "failed":
+            item["failure_explanation"] = "Unqueued could not process this email."
+    return {"items": items, "has_next": has_next}

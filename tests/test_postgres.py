@@ -85,6 +85,49 @@ def fetch_row(query, *params) -> dict[str, Any]:
 
 
 class EventPersistenceTests(unittest.TestCase):
+    def test_dashboard_filters_and_pages_events_by_first_recorded_time(self):
+        from fastapi.testclient import TestClient
+        from app.dashboard import require_operator
+        from app.main import app
+
+        with psycopg.connect(test_dsn) as connection:
+            ids = connection.execute(
+                """INSERT INTO events (gmail_message_id, status, created_at, attempts, error)
+                   SELECT 'dashboard-event-' || n, CASE WHEN n < 103 THEN 'failed' ELSE 'processed' END,
+                          CASE WHEN n = 1 THEN '2026-01-01T16:00:00Z'::timestamptz
+                               WHEN n = 102 THEN '2026-01-02T16:00:00Z'::timestamptz
+                               ELSE '2026-01-02T00:00:00Z'::timestamptz END,
+                          2, 'Private worker diagnostic'
+                   FROM generate_series(1, 103) AS n
+                   RETURNING id"""
+            ).fetchall()
+        app.dependency_overrides[require_operator] = lambda: None
+        self.addCleanup(app.dependency_overrides.pop, require_operator)
+        with TestClient(app) as client:
+            params = {
+                "status": "failed", "created_from": "2026-01-02T00:00:00+08:00",
+                "created_before": "2026-01-03T00:00:00+08:00",
+            }
+            seen = []
+            for page in range(1, 6):
+                response = client.get("/api/dashboard/events", params={**params, "page": page})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                payload = response.json()
+                self.assertEqual(payload["has_next"], page < 5)
+                seen.extend(payload["items"])
+            self.assertEqual([row["id"] for row in seen], [str(row[0]) for row in reversed(ids[:101])])
+            self.assertEqual(seen[-1]["attempts"], 2)
+            self.assertIsNone(seen[-1]["ticket_id"])
+            self.assertEqual(seen[-1]["failure_explanation"], "Unqueued could not process this email.")
+            self.assertNotIn("Private worker diagnostic", json.dumps(seen))
+            legacy = client.get("/api/dashboard/events", params=params).json()
+            self.assertEqual(len(legacy), 100)
+            self.assertNotIn(seen[-1]["id"], [row["id"] for row in legacy])
+            invalid = client.get("/api/dashboard/events", params={"page": 0})
+            self.assertEqual(invalid.status_code, 422)
+            self.assertEqual(invalid.headers["cache-control"], "no-store")
+
     def test_concurrent_claims_have_one_winner(self):
         for prior_failure in (False, True):
             with self.subTest(prior_failure=prior_failure):
@@ -219,6 +262,13 @@ class TicketPersistenceTests(unittest.TestCase):
             linked_event = next(item for item in events if item["id"] == str(event["id"]))
             self.assertEqual(linked_event["ticket_id"], str(ticket_id))
             self.assertNotIn("Diagnostic for worker logs", json.dumps(linked_event))
+            response = client.get("/api/dashboard/events", params={"page": 1, "status": "failed"},
+                                  headers=headers)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            paged_event = next(item for item in response.json()["items"] if item["id"] == str(event["id"]))
+            self.assertEqual(paged_event, {
+                **linked_event, "failure_explanation": "Unqueued could not process this email.",
+            })
 
     def test_thread_conflict_preserves_sender_and_subject_and_refreshes_timestamp(self):
         thread_id = uuid4().hex

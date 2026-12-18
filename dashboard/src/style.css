@@ -64,10 +64,10 @@ dd { margin-bottom: .65rem; }
 .refresh { font-size: .85rem; }
 .ticket-counts { margin-bottom: .9rem; }
 button[aria-pressed="true"] { color: #17459f; }
-.ticket-counts button[aria-pressed="true"], .ticket-filters button[aria-pressed="true"] {
+.ticket-counts button[aria-pressed="true"], .filters button[aria-pressed="true"] {
   background: #dbeafe; border-color: #93b7ed;
 }
-.ticket-filters label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .35rem; font-size: .87rem; }
+.filters label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .35rem; font-size: .87rem; }
 .search { max-width: 100%; }
 .search input { width: 100%; }
 .ticket-detail { flex: 0 0 40%; min-width: 0; }
@@ -77,7 +77,7 @@ button[aria-pressed="true"] { color: #17459f; }
   margin-bottom: .65rem; padding: .55rem .7rem; background: #dbeafe; overflow-wrap: anywhere;
 }
 @media (min-width: 961px) {
-  .ticket-detail { position: sticky; top: 1rem; max-height: calc(100dvh - 2rem); overflow-y: auto; }
+  .ticket-detail, .event-detail { position: sticky; top: 1rem; max-height: calc(100dvh - 2rem); overflow-y: auto; }
 }
 tr[data-selected="true"] td:first-child { box-shadow: inset 3px 0 #2563eb; }
 .gmail { display: grid; justify-items: start; gap: .4rem; margin-block: .75rem; }
@@ -95,12 +95,12 @@ a:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 3px; }
   .account { justify-items: end; margin: 0; font-size: .8rem; }
   .workspace { flex-direction: column; }
   .records, .inspector, .ticket-detail { width: 100%; }
-  .ticket-workspace[data-detail="true"] .records { display: none; }
+  .workspace[data-detail="true"] .records { display: none; }
 }
 @media (max-width: 520px) {
   th, td { padding: .55rem .4rem; font-size: .8rem; }
   .ticket-workspace table { table-layout: fixed; }
-  .ticket-workspace th { white-space: normal; }
+  .workspace th { white-space: normal; }
   .ticket-workspace th:first-child { width: 30%; }
   .ticket-workspace th:nth-child(2) { width: 24%; }
   .ticket-workspace th:nth-child(3) { width: 24%; }

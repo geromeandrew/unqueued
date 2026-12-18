@@ -287,12 +287,26 @@ def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message], str | N
     return ticket, messages, recorded_reason
 
 
-def list_dashboard_events(status: str | None) -> list[tuple[Event, int | None]]:
+def list_dashboard_events(
+    status: str | None, *, page: int | None = None, created_from: datetime | None = None,
+    created_before: datetime | None = None,
+) -> tuple[list[tuple[Event, int | None]], bool]:
     statement = select(Event, Message.ticket_id).outerjoin(
         Message, Message.gmail_message_id == Event.gmail_message_id,
     )
     if status:
         statement = statement.where(Event.status == status)
-    statement = statement.order_by(Event.created_at.desc(), Event.id.desc()).limit(100)
+    if created_from is not None:
+        statement = statement.where(Event.created_at >= created_from)
+    if created_before is not None:
+        statement = statement.where(Event.created_at < created_before)
+    statement = statement.order_by(Event.created_at.desc(), Event.id.desc())
+    page_size = 100
+    if page is None:
+        statement = statement.limit(page_size)
+    else:
+        page_size = 25
+        statement = statement.offset((page - 1) * page_size).limit(page_size + 1)
     with _sessions() as session:
-        return [(event, ticket_id) for event, ticket_id in session.execute(statement)]
+        rows = [(event, ticket_id) for event, ticket_id in session.execute(statement)]
+    return rows[:page_size], len(rows) > page_size
