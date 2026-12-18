@@ -60,6 +60,27 @@ function DateLabel({ value }: { value: string }) {
   })}</time>
 }
 
+function Refresh({ updatedAt, pending, error, onRefresh }: {
+  updatedAt?: string; pending?: boolean; error?: string; onRefresh: () => void
+}) {
+  return <div className="refresh">
+    {updatedAt && <span className="muted">Last updated <DateLabel value={updatedAt} /></span>}
+    <Button variant="outline" disabled={pending} onClick={onRefresh}>
+      <RefreshCw size={15} /> {pending ? "Refreshing" : error ? "Retry" : "Refresh"}
+    </Button>
+  </div>
+}
+
+function Pagination({ page, hasNext, onPage }: {
+  page: number; hasNext: boolean; onPage: (page: number) => void
+}) {
+  return <div className="pagination">
+    <Button variant="outline" disabled={page === 1} onClick={() => onPage(page - 1)}><ArrowLeft size={15} /> Previous</Button>
+    <span>Page {page}</span>
+    <Button variant="outline" disabled={!hasNext} onClick={() => onPage(page + 1)}>Next <ArrowRight size={15} /></Button>
+  </div>
+}
+
 type RecordResult<T> = {
   path: string
   data?: T
@@ -263,12 +284,8 @@ function Tickets({ token, state, navigate }: {
   return <>
     <div className="view-heading">
       <h1>Tickets</h1>
-      <div className="refresh">
-        {lastSuccess?.path === listPath && <span className="muted">Last updated <DateLabel value={lastSuccess.time} /></span>}
-        <Button variant="outline" disabled={refreshing} onClick={() => setRevision(current => current + 1)}>
-          <RefreshCw size={15} /> {refreshing ? "Refreshing" : refreshError ? "Retry" : "Refresh"}
-        </Button>
-      </div>
+      <Refresh updatedAt={lastSuccess?.path === listPath ? lastSuccess.time : undefined}
+        pending={refreshing} error={refreshError} onRefresh={() => setRevision(current => current + 1)} />
     </div>
     <div className="workspace ticket-workspace" data-detail={Boolean(selected)}>
       <div className="records" ref={records} aria-label="Tickets">
@@ -305,11 +322,8 @@ function Tickets({ token, state, navigate }: {
             <td>{ticket.customer_email}</td><td><Badge status={ticket.status} /></td><td><DateLabel value={ticket.updated_at} /></td>
           </tr>)}</tbody></table></div>
         {!data.items.length && <p className="notice">No matching Tickets.</p>}
-        <div className="pagination">
-          <Button variant="outline" disabled={page === 1} onClick={() => navigate({ ...state, page: page - 1, selected: null, scroll: 0 })}><ArrowLeft size={15} /> Previous</Button>
-          <span>Page {page}</span>
-          <Button variant="outline" disabled={!data.has_next} onClick={() => navigate({ ...state, page: page + 1, selected: null, scroll: 0 })}>Next <ArrowRight size={15} /></Button>
-        </div>
+        <Pagination page={page} hasNext={data.has_next}
+          onPage={page => navigate({ ...state, page, selected: null, scroll: 0 })} />
       </>}</Results>
     </div>
     {selected && <div className="ticket-detail" ref={detail} tabIndex={-1}>
@@ -325,6 +339,8 @@ function Events({ token, state, navigate, openTicket }: {
   const { status, from, through, page, selected } = state
   const [revision, setRevision] = useState(0)
   const inspector = useRef<HTMLElement>(null)
+  const records = useRef<HTMLDivElement>(null)
+  const returnFocus = useRef<HTMLButtonElement | null>(null)
   const query = new URLSearchParams({ page: String(page) })
   if (status) query.set("status", status)
   if (from) query.set("created_from", localDateBoundary(from))
@@ -335,21 +351,26 @@ function Events({ token, state, navigate, openTicket }: {
 
   useEffect(() => {
     if (detailId) inspector.current?.focus()
+    else if (returnFocus.current) {
+      returnFocus.current.focus()
+      returnFocus.current = null
+    }
   }, [detailId])
 
   function applyFilters(filters: Partial<Pick<EventView, "status" | "from" | "through">>) {
     navigate({ ...state, ...filters, page: 1, selected: null })
   }
 
+  function closeDetails() {
+    returnFocus.current = records.current?.querySelector('button[aria-pressed="true"]') ?? null
+    navigate({ ...state, selected: null })
+  }
+
   return <>
     <div className="view-heading">
       <h1>Events</h1>
-      <div className="refresh">
-        {result?.updatedAt && <span className="muted">Last updated <DateLabel value={result.updatedAt} /></span>}
-        <Button variant="outline" disabled={result?.pending} onClick={() => setRevision(current => current + 1)}>
-          <RefreshCw size={15} /> {result?.pending ? "Refreshing" : result?.error ? "Retry" : "Refresh"}
-        </Button>
-      </div>
+      <Refresh updatedAt={result?.updatedAt} pending={result?.pending} error={result?.error}
+        onRefresh={() => setRevision(current => current + 1)} />
     </div>
     <div className="filters">
       <label>Status <select value={status} onChange={event => applyFilters({ status: event.target.value as EventView["status"] })}>
@@ -362,21 +383,17 @@ function Events({ token, state, navigate, openTicket }: {
       <Button variant="outline" onClick={() => navigate(initialEvents)}>Clear filters</Button>
     </div>
     <Results result={result}>{data => <div className="workspace event-workspace" data-detail={Boolean(detail)}>
-      <div className="records">
+      <div className="records" ref={records}>
         <div className="table-wrap"><table><thead><tr><th>Event</th><th>Status</th><th>Attempts</th><th>First recorded</th></tr></thead>
           <tbody>{data.items.map(event => <tr key={event.id} data-selected={selected === event.id}>
             <td><button className="record-link" aria-pressed={selected === event.id} onClick={() => navigate({ ...state, selected: event.id })}>Event {event.id}</button></td>
             <td><Badge status={event.status} /></td><td>{event.attempts}</td><td><DateLabel value={event.created_at} /></td>
           </tr>)}</tbody></table></div>
         {!data.items.length && <p className="notice">No matching Events.</p>}
-        <div className="pagination">
-          <Button variant="outline" disabled={page === 1} onClick={() => navigate({ ...state, page: page - 1, selected: null })}><ArrowLeft size={15} /> Previous</Button>
-          <span>Page {page}</span>
-          <Button variant="outline" disabled={!data.has_next} onClick={() => navigate({ ...state, page: page + 1, selected: null })}>Next <ArrowRight size={15} /></Button>
-        </div>
+        <Pagination page={page} hasNext={data.has_next} onPage={page => navigate({ ...state, page, selected: null })} />
       </div>
       {detail && <aside className="inspector event-detail" aria-label="Event details" ref={inspector} tabIndex={-1}>
-        <div className="inspector-top"><Button variant="outline" onClick={() => navigate({ ...state, selected: null })}>Close details</Button></div>
+        <div className="inspector-top"><Button variant="outline" onClick={closeDetails}>Close details</Button></div>
         <Badge status={detail.status} /><h2>Event {detail.id}</h2>
         <dl><dt>First recorded</dt><dd><DateLabel value={detail.created_at} /></dd><dt>Attempts</dt><dd>{detail.attempts}</dd>
           {detail.action && <><dt>Outcome</dt><dd>{detail.action}</dd></>}

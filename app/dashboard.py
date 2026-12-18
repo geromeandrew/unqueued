@@ -117,7 +117,7 @@ def ticket_detail(ticket_id: TicketId):
 @router.get("/events")
 def events(
     status: EventStatus | None = None,
-    page: Annotated[int, Query(ge=1, le=100_000)] | None = None,
+    page: Annotated[int, Query(ge=1, le=2**53 - 1)] | None = None,
     created_from: AwareDatetime | None = None,
     created_before: AwareDatetime | None = None,
 ):

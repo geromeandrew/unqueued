@@ -91,7 +91,7 @@ class EventPersistenceTests(unittest.TestCase):
         from app.main import app
 
         with psycopg.connect(test_dsn) as connection:
-            ids = connection.execute(
+            rows = connection.execute(
                 """INSERT INTO events (gmail_message_id, status, created_at, attempts, error)
                    SELECT 'dashboard-event-' || n, CASE WHEN n < 103 THEN 'failed' ELSE 'processed' END,
                           CASE WHEN n = 1 THEN '2026-01-01T16:00:00Z'::timestamptz
@@ -99,8 +99,11 @@ class EventPersistenceTests(unittest.TestCase):
                                ELSE '2026-01-02T00:00:00Z'::timestamptz END,
                           2, 'Private worker diagnostic'
                    FROM generate_series(1, 103) AS n
-                   RETURNING id"""
+                   RETURNING id, gmail_message_id"""
             ).fetchall()
+        ids = {message_id: record_id for record_id, message_id in rows}
+        oldest_id = ids["dashboard-event-1"]
+        same_time = [ids[f"dashboard-event-{n}"] for n in range(2, 102)]
         app.dependency_overrides[require_operator] = lambda: None
         self.addCleanup(app.dependency_overrides.pop, require_operator)
         with TestClient(app) as client:
@@ -116,7 +119,7 @@ class EventPersistenceTests(unittest.TestCase):
                 payload = response.json()
                 self.assertEqual(payload["has_next"], page < 5)
                 seen.extend(payload["items"])
-            self.assertEqual([row["id"] for row in seen], [str(row[0]) for row in reversed(ids[:101])])
+            self.assertEqual([row["id"] for row in seen], [str(id_) for id_ in [*sorted(same_time, reverse=True), oldest_id]])
             self.assertEqual(seen[-1]["attempts"], 2)
             self.assertIsNone(seen[-1]["ticket_id"])
             self.assertEqual(seen[-1]["failure_explanation"], "Unqueued could not process this email.")
