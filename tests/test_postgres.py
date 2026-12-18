@@ -154,8 +154,9 @@ class TicketPersistenceTests(unittest.TestCase):
         from app.main import app
 
         subject = uuid4().hex
-        ids = [db.upsert_ticket(uuid4().hex, "customer@example.test", subject) for _ in range(27)]
+        ids = [db.upsert_ticket(uuid4().hex, "customer@example.test", subject) for _ in range(28)]
         db.update_ticket(ids[0], "escalated")
+        db.update_ticket(ids[1], "answered")
         with psycopg.connect(test_dsn) as connection:
             connection.execute("UPDATE tickets SET updated_at = '2026-01-02T00:00:00Z' WHERE subject = %s", (subject,))
         app.dependency_overrides[require_operator] = lambda: None
@@ -168,8 +169,8 @@ class TicketPersistenceTests(unittest.TestCase):
             response = client.get("/api/dashboard/tickets", params=params)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers["cache-control"], "no-store")
-            self.assertEqual(response.json()["counts"], {"all": 27, "answered": 0, "escalated": 1})
-            self.assertEqual([row["id"] for row in response.json()["items"]], [str(ids[1])])
+            self.assertEqual(response.json()["counts"], {"all": 28, "answered": 1, "escalated": 1})
+            self.assertEqual([row["id"] for row in response.json()["items"]], [str(ids[2])])
             params.update(page=1, updated_from="2026-01-01T00:00:00Z", updated_before="2026-01-02T00:00:00Z")
             self.assertEqual(client.get("/api/dashboard/tickets", params=params).json()["items"], [])
 

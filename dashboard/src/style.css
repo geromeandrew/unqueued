@@ -72,6 +72,13 @@ button[aria-pressed="true"] { color: #17459f; }
 .search input { width: 100%; }
 .ticket-detail { flex: 0 0 40%; min-width: 0; }
 .ticket-detail:focus { outline: none; }
+.selected-ticket {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .65rem;
+  margin-bottom: .65rem; padding: .55rem .7rem; background: #dbeafe; overflow-wrap: anywhere;
+}
+@media (min-width: 961px) {
+  .ticket-detail { position: sticky; top: 1rem; max-height: calc(100dvh - 2rem); overflow-y: auto; }
+}
 tr[data-selected="true"] td:first-child { box-shadow: inset 3px 0 #2563eb; }
 .gmail { display: grid; justify-items: start; gap: .4rem; margin-block: .75rem; }
 .gmail a { color: #17459f; font-weight: 650; text-decoration: underline; }

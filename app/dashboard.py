@@ -95,16 +95,16 @@ def tickets(
 
 @router.get("/tickets/{ticket_id}")
 def ticket_detail(ticket_id: TicketId):
-    from app.db import get_dashboard_handoff_reason, get_dashboard_ticket
+    from app.db import get_dashboard_ticket
 
     detail = get_dashboard_ticket(ticket_id)
     if detail is None:
         raise HTTPException(404, "Ticket not found")
-    ticket, messages = detail
+    ticket, messages, handoff_reason = detail
     return {
         **ticket_summary(ticket),
         "gmail_thread_id": ticket.gmail_thread_id,
-        "handoff_reason": get_dashboard_handoff_reason(ticket_id) if ticket.status == "escalated" else None,
+        "handoff_reason": handoff_reason,
         "proposed_action": ticket.proposed_action,
         "messages": [
             {"id": str(message.id), "direction": message.direction, "from_address": message.from_address,

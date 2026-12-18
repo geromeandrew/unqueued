@@ -148,10 +148,9 @@ function Login() {
   </main>
 }
 
-function TicketInspector({ id, token, revision, onClose }: {
-  id: string; token: string; revision: number; onClose: () => void
+function TicketInspector({ result, onClose }: {
+  result?: RecordResult<TicketDetail>; onClose: () => void
 }) {
-  const result = useRecords<TicketDetail>(`tickets/${id}`, token, revision)
   return <aside className="inspector" aria-label="Ticket details">
     <div className="inspector-top"><Button variant="outline" onClick={onClose}>Close details</Button></div>
     <Results result={result}>{ticket => <>
@@ -179,7 +178,8 @@ function TicketInspector({ id, token, revision, onClose }: {
   </aside>
 }
 
-type TicketFilters = { search: string; status: string; from: string; through: string }
+const ticketStatuses = ["open", "answered", "escalated"] as const
+type TicketFilters = { search: string; status: Ticket["status"] | ""; from: string; through: string }
 type WorkspaceState = {
   view: "tickets" | "events"
   filters: TicketFilters
@@ -214,27 +214,42 @@ function Tickets({ token, state, navigate }: {
   const { filters, page, selected, scroll } = state
   const [input, setInput] = useState(filters.search)
   const [revision, setRevision] = useState(0)
+  const [lastSuccess, setLastSuccess] = useState<{ path: string; time: string }>()
   const restoreScroll = useRef(true)
   const listPath = `tickets?${buildTicketQuery(filters, page)}`
   const detail = useRef<HTMLDivElement>(null)
+  const records = useRef<HTMLDivElement>(null)
   const result = useRecords<TicketPage>(listPath, token, revision)
+  const detailResult = useRecords<TicketDetail>(selected ? `tickets/${selected}` : null, token, revision)
+  const activeTicket = detailResult?.data
+  const outsidePage = activeTicket && result?.data && !result.data.items.some(ticket => ticket.id === selected)
+  const refreshing = result?.pending || detailResult?.pending
+  const refreshError = result?.error || detailResult?.error
+
+  useEffect(() => {
+    const time = result?.updatedAt
+    if (time && !refreshing && !refreshError && (!selected || activeTicket)) {
+      setLastSuccess({ path: listPath, time })
+    }
+  }, [activeTicket, listPath, refreshError, refreshing, result?.updatedAt, selected])
 
   useEffect(() => setInput(filters.search), [filters.search])
   useEffect(() => {
     restoreScroll.current = true
-    if (selected && window.matchMedia("(max-width: 960px)").matches) {
+    if (selected && records.current?.getClientRects().length === 0) {
       window.scrollTo(0, 0)
       detail.current?.focus({ preventScroll: true })
     }
   }, [selected, scroll, listPath])
   useEffect(() => {
-    if (!result?.data || !restoreScroll.current) return
-    restoreScroll.current = false
-    if (!selected) window.scrollTo(0, scroll)
-    else if (!window.matchMedia("(max-width: 960px)").matches) {
-      document.querySelector('[aria-label="Tickets"] tr[data-selected="true"]')?.scrollIntoView({ block: "nearest" })
+    if (!result?.data) return
+    if (selected) {
+      records.current?.querySelector('[data-selected="true"]')?.scrollIntoView({ block: "nearest" })
+    } else if (restoreScroll.current) {
+      restoreScroll.current = false
+      window.scrollTo(0, scroll)
     }
-  }, [result?.data, scroll, selected])
+  }, [result?.data, outsidePage, scroll, selected])
 
   function applyFilters(next: TicketFilters) {
     navigate({ ...state, filters: next, page: 1, selected: null, scroll: 0 })
@@ -244,20 +259,20 @@ function Tickets({ token, state, navigate }: {
     <div className="view-heading">
       <h1>Tickets</h1>
       <div className="refresh">
-        {result?.updatedAt && <span className="muted">Last updated <DateLabel value={result.updatedAt} /></span>}
-        <Button variant="outline" disabled={result?.pending} onClick={() => setRevision(current => current + 1)}>
-          <RefreshCw size={15} /> {result?.pending ? "Refreshing" : result?.error ? "Retry" : "Refresh"}
+        {lastSuccess?.path === listPath && <span className="muted">Last updated <DateLabel value={lastSuccess.time} /></span>}
+        <Button variant="outline" disabled={refreshing} onClick={() => setRevision(current => current + 1)}>
+          <RefreshCw size={15} /> {refreshing ? "Refreshing" : refreshError ? "Retry" : "Refresh"}
         </Button>
       </div>
     </div>
     <div className="workspace ticket-workspace" data-detail={Boolean(selected)}>
-      <div className="records" aria-label="Tickets">
+      <div className="records" ref={records} aria-label="Tickets">
         <form className="filters ticket-filters" onSubmit={event => { event.preventDefault(); applyFilters({ ...filters, search: input.trim() }) }}>
           <div className="search"><Search size={17} /><input aria-label="Search by subject or Customer email" placeholder="Search subject or email" value={input} maxLength={200} onChange={event => setInput(event.target.value)} /></div>
           <Button variant="outline" type="submit">Search</Button>
-          <label>Status <select value={filters.status} onChange={event => applyFilters({ ...filters, status: event.target.value })}>
+          <label>Status <select value={filters.status} onChange={event => applyFilters({ ...filters, status: event.target.value as TicketFilters["status"] })}>
             <option value="">All statuses</option>
-            {(["open", "answered", "escalated"] as const).map(status => <option key={status} value={status}>{labels[status]}</option>)}
+            {ticketStatuses.map(status => <option key={status} value={status}>{labels[status]}</option>)}
           </select></label>
           <label>Updated from <input type="date" value={filters.from} onChange={event => applyFilters({ ...filters, from: event.target.value })} /></label>
           <label>Through <input type="date" value={filters.through} onChange={event => applyFilters({ ...filters, through: event.target.value })} /></label>
@@ -274,6 +289,11 @@ function Tickets({ token, state, navigate }: {
             </Button>
           })}
         </div>
+        {outsidePage && <div className="selected-ticket" data-selected="true">
+          <span className="muted">Selected Ticket outside this page</span>
+          <strong>{activeTicket.subject || "(No subject)"}</strong>
+          <Badge status={activeTicket.status} />
+        </div>}
         <div className="table-wrap"><table><thead><tr><th>Subject</th><th>Customer</th><th>Status</th><th>Updated</th></tr></thead>
           <tbody>{data.items.map(ticket => <tr key={ticket.id} data-selected={selected === ticket.id}>
             <td><button className="record-link" onClick={() => navigate({ ...state, selected: ticket.id, scroll: window.scrollY })} aria-pressed={selected === ticket.id}>{ticket.subject || "(No subject)"}</button></td>
@@ -288,7 +308,7 @@ function Tickets({ token, state, navigate }: {
       </>}</Results>
     </div>
     {selected && <div className="ticket-detail" ref={detail} tabIndex={-1}>
-      <TicketInspector key={selected} id={selected} token={token} revision={revision}
+      <TicketInspector key={selected} result={detailResult}
         onClose={() => navigate({ ...state, selected: null })} />
     </div>}
   </div></>
@@ -357,13 +377,23 @@ function Dashboard({ session }: { session: Session }) {
   useEffect(() => {
     sessionStorage.setItem(storageKey, JSON.stringify(workspace))
     window.history.replaceState({ ...window.history.state, unqueued: { operator, workspace } }, "")
+    const saveListPosition = () => {
+      if (workspace.view !== "tickets" || workspace.selected) return
+      const snapshot = { ...workspace, scroll: window.scrollY }
+      sessionStorage.setItem(storageKey, JSON.stringify(snapshot))
+      window.history.replaceState({ ...window.history.state, unqueued: { operator, workspace: snapshot } }, "")
+    }
+    window.addEventListener("pagehide", saveListPosition)
+    return () => window.removeEventListener("pagehide", saveListPosition)
   }, [operator, storageKey, workspace])
 
   function navigate(next: WorkspaceState) {
+    const scroll = workspace.view === "tickets" && !workspace.selected ? window.scrollY : workspace.scroll
     window.history.replaceState({
       ...window.history.state,
-      unqueued: { operator, workspace: { ...workspace, scroll: workspace.selected ? workspace.scroll : window.scrollY } },
+      unqueued: { operator, workspace: { ...workspace, scroll } },
     }, "")
+    if (next.view === "events") next = { ...next, scroll }
     window.history.pushState({ ...window.history.state, unqueued: { operator, workspace: next } }, "")
     setWorkspace(next)
   }
@@ -402,7 +432,7 @@ function Dashboard({ session }: { session: Session }) {
             <Button variant="outline" onClick={() => setRevision(current => current + 1)}><RefreshCw size={15} /> Refresh</Button>
           </div>
           <Events token={session.access_token} revision={revision}
-            openTicket={id => navigate({ ...workspace, view: "tickets", selected: id, scroll: 0 })} />
+            openTicket={id => navigate({ ...workspace, view: "tickets", selected: id })} />
         </>}
     </main>
   </div>

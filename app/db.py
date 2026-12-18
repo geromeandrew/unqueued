@@ -254,6 +254,8 @@ def query_dashboard_tickets(
         statement = statement.where(Ticket.status == status)
     statement = statement.order_by(Ticket.updated_at.desc(), Ticket.id.desc())
     with _sessions() as session:
+        if include_counts:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         rows = list(session.scalars(statement.offset((page - 1) * page_size).limit(page_size + 1)))
         counts = {status: count for status, count in session.execute(counts_query)} if include_counts else {}
     return rows[:page_size], len(rows) > page_size, {
@@ -261,28 +263,28 @@ def query_dashboard_tickets(
     }
 
 
-def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message]] | None:
+def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message], str | None] | None:
+    reason = Event.result["reason"].as_string()
+    handoff_reason = (
+        select(reason)
+        .join(Message, Message.gmail_message_id == Event.gmail_message_id)
+        .where(
+            Message.ticket_id == Ticket.id, Ticket.status == "escalated",
+            Event.result["action"].as_string() == "escalate", reason.is_not(None),
+        )
+        .order_by(Event.created_at.desc(), Event.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
     with _sessions() as session:
-        ticket = session.get(Ticket, ticket_id)
-        if ticket is None:
+        row = session.execute(select(Ticket, handoff_reason).where(Ticket.id == ticket_id)).one_or_none()
+        if row is None:
             return None
+        ticket, recorded_reason = row
         messages = list(session.scalars(
             select(Message).where(Message.ticket_id == ticket_id).order_by(Message.created_at, Message.id)
         ))
-    return ticket, messages
-
-
-def get_dashboard_handoff_reason(ticket_id: int) -> str | None:
-    reason = Event.result["reason"].as_string()
-    statement = (
-        select(reason)
-        .join(Message, Message.gmail_message_id == Event.gmail_message_id)
-        .where(Message.ticket_id == ticket_id, Event.result["action"].as_string() == "escalate", reason.is_not(None))
-        .order_by(Event.created_at.desc(), Event.id.desc())
-        .limit(1)
-    )
-    with _sessions() as session:
-        return session.scalar(statement)
+    return ticket, messages, recorded_reason
 
 
 def list_dashboard_events(status: str | None) -> list[tuple[Event, int | None]]:
