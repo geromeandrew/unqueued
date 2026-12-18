@@ -1,4 +1,5 @@
 from typing import Any
+from datetime import datetime
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -228,6 +229,14 @@ def replace_knowledge_base(
 
 
 def list_dashboard_tickets(q: str, handed_off: bool, page: int) -> tuple[list[Ticket], bool]:
+    rows, has_next, _ = query_dashboard_tickets(q, page, status="escalated" if handed_off else None)
+    return rows, has_next
+
+
+def query_dashboard_tickets(
+    q: str, page: int, *, status: str | None = None, updated_from: datetime | None = None,
+    updated_before: datetime | None = None, include_counts: bool = False,
+) -> tuple[list[Ticket], bool, dict[str, int]]:
     page_size = 25
     statement = select(Ticket)
     if q.strip():
@@ -236,12 +245,20 @@ def list_dashboard_tickets(q: str, handed_off: bool, page: int) -> tuple[list[Ti
             Ticket.subject.icontains(term, autoescape=True),
             Ticket.customer_email.icontains(term, autoescape=True),
         ))
-    if handed_off:
-        statement = statement.where(Ticket.status == "escalated")
+    if updated_from is not None:
+        statement = statement.where(Ticket.updated_at >= updated_from)
+    if updated_before is not None:
+        statement = statement.where(Ticket.updated_at < updated_before)
+    counts_query = statement.with_only_columns(Ticket.status, func.count()).group_by(Ticket.status)
+    if status:
+        statement = statement.where(Ticket.status == status)
     statement = statement.order_by(Ticket.updated_at.desc(), Ticket.id.desc())
     with _sessions() as session:
         rows = list(session.scalars(statement.offset((page - 1) * page_size).limit(page_size + 1)))
-    return rows[:page_size], len(rows) > page_size
+        counts = {status: count for status, count in session.execute(counts_query)} if include_counts else {}
+    return rows[:page_size], len(rows) > page_size, {
+        "all": sum(counts.values()), "answered": counts.get("answered", 0), "escalated": counts.get("escalated", 0),
+    }
 
 
 def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message]] | None:
@@ -253,6 +270,19 @@ def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message]] | None:
             select(Message).where(Message.ticket_id == ticket_id).order_by(Message.created_at, Message.id)
         ))
     return ticket, messages
+
+
+def get_dashboard_handoff_reason(ticket_id: int) -> str | None:
+    reason = Event.result["reason"].as_string()
+    statement = (
+        select(reason)
+        .join(Message, Message.gmail_message_id == Event.gmail_message_id)
+        .where(Message.ticket_id == ticket_id, Event.result["action"].as_string() == "escalate", reason.is_not(None))
+        .order_by(Event.created_at.desc(), Event.id.desc())
+        .limit(1)
+    )
+    with _sessions() as session:
+        return session.scalar(statement)
 
 
 def list_dashboard_events(status: str | None) -> list[tuple[Event, int | None]]:

@@ -5,6 +5,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import AwareDatetime
 from pydantic_settings import BaseSettings
 from app.models import Ticket
 
@@ -72,16 +73,29 @@ def tickets(
     q: Annotated[str, Query(max_length=200)] = "",
     handed_off: bool = False,
     page: Annotated[int, Query(ge=1, le=100_000)] = 1,
+    status: Literal["open", "answered", "escalated"] | None = None,
+    updated_from: AwareDatetime | None = None,
+    updated_before: AwareDatetime | None = None,
+    include_counts: bool = False,
 ):
-    from app.db import list_dashboard_tickets
+    from app.db import list_dashboard_tickets, query_dashboard_tickets
 
-    rows, has_next = list_dashboard_tickets(q, handed_off, page)
-    return {"items": [ticket_summary(ticket) for ticket in rows], "has_next": has_next}
+    if include_counts or status or updated_from or updated_before:
+        rows, has_next, counts = query_dashboard_tickets(
+            q, page, status="escalated" if handed_off else status,
+            updated_from=updated_from, updated_before=updated_before, include_counts=include_counts,
+        )
+    else:
+        rows, has_next = list_dashboard_tickets(q, handed_off, page)
+    result = {"items": [ticket_summary(ticket) for ticket in rows], "has_next": has_next}
+    if include_counts:
+        result["counts"] = counts
+    return result
 
 
 @router.get("/tickets/{ticket_id}")
 def ticket_detail(ticket_id: TicketId):
-    from app.db import get_dashboard_ticket
+    from app.db import get_dashboard_handoff_reason, get_dashboard_ticket
 
     detail = get_dashboard_ticket(ticket_id)
     if detail is None:
@@ -89,6 +103,8 @@ def ticket_detail(ticket_id: TicketId):
     ticket, messages = detail
     return {
         **ticket_summary(ticket),
+        "gmail_thread_id": ticket.gmail_thread_id,
+        "handoff_reason": get_dashboard_handoff_reason(ticket_id) if ticket.status == "escalated" else None,
         "proposed_action": ticket.proposed_action,
         "messages": [
             {"id": str(message.id), "direction": message.direction, "from_address": message.from_address,

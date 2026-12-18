@@ -148,6 +148,31 @@ class EventPersistenceTests(unittest.TestCase):
 
 
 class TicketPersistenceTests(unittest.TestCase):
+    def test_dashboard_counts_cover_all_matching_pages_and_statuses(self):
+        from fastapi.testclient import TestClient
+        from app.dashboard import require_operator
+        from app.main import app
+
+        subject = uuid4().hex
+        ids = [db.upsert_ticket(uuid4().hex, "customer@example.test", subject) for _ in range(27)]
+        db.update_ticket(ids[0], "escalated")
+        with psycopg.connect(test_dsn) as connection:
+            connection.execute("UPDATE tickets SET updated_at = '2026-01-02T00:00:00Z' WHERE subject = %s", (subject,))
+        app.dependency_overrides[require_operator] = lambda: None
+        self.addCleanup(app.dependency_overrides.pop, require_operator)
+        with TestClient(app) as client:
+            params = {
+                "q": subject, "status": "open", "include_counts": True, "page": 2,
+                "updated_from": "2026-01-02T00:00:00Z", "updated_before": "2026-01-03T00:00:00Z",
+            }
+            response = client.get("/api/dashboard/tickets", params=params)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.json()["counts"], {"all": 27, "answered": 0, "escalated": 1})
+            self.assertEqual([row["id"] for row in response.json()["items"]], [str(ids[1])])
+            params.update(page=1, updated_from="2026-01-01T00:00:00Z", updated_before="2026-01-02T00:00:00Z")
+            self.assertEqual(client.get("/api/dashboard/tickets", params=params).json()["items"], [])
+
     def test_operator_reads_ticket_and_related_event_without_raw_error(self):
         from fastapi.testclient import TestClient
 
@@ -162,6 +187,10 @@ class TicketPersistenceTests(unittest.TestCase):
         db.save_message(ticket_id, message_id, "in", customer, "Can I exchange it?")
         event = db.start_event(message_id)
         db.fail_event(event["id"], "Diagnostic for worker logs")
+        handoff_message_id = f"handoff-{uuid4()}"
+        db.save_message(ticket_id, handoff_message_id, "in", customer, "I can bring it in.")
+        handoff_event = db.start_event(handoff_message_id)
+        db.finish_event(handoff_event["id"], "processed", {"action": "escalate", "reason": "exchange-policy"})
         headers = {"Authorization": "Bearer example-token"}
 
         with (
@@ -181,7 +210,10 @@ class TicketPersistenceTests(unittest.TestCase):
             self.assertEqual([ticket["id"] for ticket in listing.json()["items"]], [str(ticket_id)])
             detail = client.get(f"/api/dashboard/tickets/{ticket_id}", headers=headers).json()
             self.assertEqual(detail["proposed_action"], "exchange")
-            self.assertEqual([message["body"] for message in detail["messages"]], ["Can I exchange it?"])
+            self.assertEqual(detail["gmail_thread_id"], message_id)
+            self.assertEqual(detail["handoff_reason"], "exchange-policy")
+            self.assertEqual([message["body"] for message in detail["messages"]],
+                             ["Can I exchange it?", "I can bring it in."])
             events = client.get("/api/dashboard/events", params={"status": "failed"}, headers=headers).json()
             linked_event = next(item for item in events if item["id"] == str(event["id"]))
             self.assertEqual(linked_event["ticket_id"], str(ticket_id))

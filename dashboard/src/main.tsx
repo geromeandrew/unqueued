@@ -1,7 +1,7 @@
 import { createClient } from "@supabase/supabase-js"
 import type { Session } from "@supabase/supabase-js"
 import { ArrowLeft, ArrowRight, Inbox, List, LogOut, RefreshCw, Search } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { FormEvent, ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { Button } from "./button"
@@ -9,6 +9,8 @@ import { Badge as StatusBadge } from "./components/ui/badge"
 import "./style.css"
 
 const authUrl = import.meta.env.VITE_SUPABASE_URL
+const gmailMailbox = import.meta.env.VITE_GMAIL_MAILBOX?.trim()
+const gmailAccountPath = gmailMailbox ? `u/${encodeURIComponent(gmailMailbox)}/` : ""
 const authKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
 const auth = authUrl && authKey ? createClient(authUrl, authKey, {
   auth: { storage: window.sessionStorage, detectSessionInUrl: false },
@@ -22,6 +24,8 @@ type Ticket = {
   updated_at: string
 }
 type TicketDetail = Ticket & {
+  gmail_thread_id: string | null
+  handoff_reason: string | null
   proposed_action: string | null
   messages: { id: string; direction: "in" | "out"; from_address: string; body: string; created_at: string }[]
 }
@@ -36,7 +40,7 @@ type SupportEvent = {
   action: string | null
   reason: string | null
 }
-type TicketPage = { items: Ticket[]; has_next: boolean }
+type TicketPage = { items: Ticket[]; has_next: boolean; counts: Record<"all" | "answered" | "escalated", number> }
 
 const labels = {
   open: "Open", answered: "Replied", escalated: "Handed off",
@@ -54,11 +58,23 @@ function DateLabel({ value }: { value: string }) {
   })}</time>
 }
 
+type RecordResult<T> = {
+  path: string
+  data?: T
+  error?: string
+  updatedAt?: string
+  pending?: boolean
+}
+
 function useRecords<T>(path: string | null, token: string, revision: number) {
-  const [result, setResult] = useState<{ path: string; data?: T; error?: string }>()
+  const [result, setResult] = useState<RecordResult<T>>()
   useEffect(() => {
     if (!path) return
     const controller = new AbortController()
+    setResult(previous => ({
+      ...(previous?.path === path ? previous : undefined),
+      path, pending: true, error: undefined,
+    }))
     fetch(`/api/dashboard/${path}`, {
       headers: { Authorization: `Bearer ${token}` },
       signal: controller.signal,
@@ -70,10 +86,14 @@ function useRecords<T>(path: string | null, token: string, revision: number) {
       if (!response.ok) throw new Error("Could not load records. Try refreshing.")
       return await response.json() as T
     }).then(data => {
-      if (!controller.signal.aborted) setResult({ path, data })
+      if (!controller.signal.aborted) setResult({ path, data, updatedAt: new Date().toISOString() })
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) {
-        setResult({ path, error: error instanceof Error ? error.message : "Could not load records." })
+        setResult(previous => ({
+          ...(previous?.path === path ? previous : undefined),
+          path, pending: false,
+          error: error instanceof Error ? error.message : "Could not load records.",
+        }))
       }
     })
     return () => controller.abort()
@@ -85,9 +105,11 @@ function Results<T>({ result, children }: {
   result?: { data?: T; error?: string }
   children: (data: T) => ReactNode
 }) {
-  if (result?.error) return <p className="notice error" role="alert">{result.error}</p>
-  if (result?.data === undefined) return <p className="notice" role="status">Loading…</p>
-  return children(result.data)
+  return <>
+    {result?.error && <p className="notice error" role="alert">{result.error}</p>}
+    {result?.data !== undefined ? children(result.data) : !result?.error &&
+      <p className="notice" role="status">Loading records.</p>}
+  </>
 }
 
 function Login() {
@@ -133,11 +155,17 @@ function TicketInspector({ id, token, revision, onClose }: {
   return <aside className="inspector" aria-label="Ticket details">
     <div className="inspector-top"><Button variant="outline" onClick={onClose}>Close details</Button></div>
     <Results result={result}>{ticket => <>
-      <Badge status={ticket.status} />
       <h2>{ticket.subject || "(No subject)"}</h2>
-      <p className="muted">{ticket.customer_email}</p>
+      <p className="muted">{ticket.customer_email || "Customer email unavailable"}</p>
+      <Badge status={ticket.status} />
+      {ticket.gmail_thread_id && <p className="gmail">
+        <a href={`https://mail.google.com/mail/${gmailAccountPath}#all/${encodeURIComponent(ticket.gmail_thread_id)}`}
+          target="_blank" rel="noopener noreferrer">Open in Gmail</a>
+        <span className="muted">Use the Client mailbox to open this thread. If needed, open the link in a browser profile signed in to that mailbox.</span>
+      </p>}
       {ticket.status === "answered" && <p className="muted">Unqueued sent a reply. It may have asked for clarification.</p>}
       {ticket.status === "escalated" && <p className="muted">Unqueued recorded a Handoff. Check Gmail for any follow-up.</p>}
+      {ticket.handoff_reason && <section className="proposed"><h3>Handoff reason</h3><p>{ticket.handoff_reason}</p></section>}
       {ticket.proposed_action && <section className="proposed"><h3>Proposed action</h3><p>{ticket.proposed_action}</p></section>}
       <h3>Recorded messages</h3>
       <p className="muted">For the full conversation and human follow-up, use Gmail.</p>
@@ -151,38 +179,119 @@ function TicketInspector({ id, token, revision, onClose }: {
   </aside>
 }
 
-function Tickets({ token, revision, selected, select }: {
-  token: string; revision: number; selected: string | null; select: (id: string | null) => void
+type TicketFilters = { search: string; status: string; from: string; through: string }
+type WorkspaceState = {
+  view: "tickets" | "events"
+  filters: TicketFilters
+  page: number
+  selected: string | null
+  scroll: number
+}
+
+const emptyFilters: TicketFilters = { search: "", status: "", from: "", through: "" }
+const initialWorkspace: WorkspaceState = { view: "tickets", filters: emptyFilters, page: 1, selected: null, scroll: 0 }
+
+function localDateBoundary(value: string, dayOffset = 0) {
+  const date = new Date(`${value}T00:00:00`)
+  if (dayOffset) {
+    date.setDate(date.getDate() + dayOffset)
+    date.setHours(0, 0, 0, 0)
+  }
+  return date.toISOString()
+}
+
+function buildTicketQuery(filters: TicketFilters, page: number) {
+  const query = new URLSearchParams({ q: filters.search, include_counts: "true", page: String(page) })
+  if (filters.status) query.set("status", filters.status)
+  if (filters.from) query.set("updated_from", localDateBoundary(filters.from))
+  if (filters.through) query.set("updated_before", localDateBoundary(filters.through, 1))
+  return query
+}
+
+function Tickets({ token, state, navigate }: {
+  token: string; state: WorkspaceState; navigate: (state: WorkspaceState) => void
 }) {
-  const [input, setInput] = useState("")
-  const [search, setSearch] = useState("")
-  const [handedOff, setHandedOff] = useState(false)
-  const [page, setPage] = useState(1)
-  const query = new URLSearchParams({ q: search, handed_off: String(handedOff), page: String(page) })
-  const result = useRecords<TicketPage>(`tickets?${query}`, token, revision)
-  return <div className="workspace">
-    <div className="records">
-      <form className="filters" onSubmit={event => { event.preventDefault(); setSearch(input); setPage(1) }}>
-        <div className="search"><Search size={17} /><input aria-label="Search by subject or Customer email" placeholder="Search subject or email" value={input} maxLength={200} onChange={event => setInput(event.target.value)} /></div>
-        <Button variant="outline" type="submit">Search</Button>
-        <label className="check"><input type="checkbox" checked={handedOff} onChange={event => { setHandedOff(event.target.checked); setPage(1) }} /> Handed off</label>
-      </form>
+  const { filters, page, selected, scroll } = state
+  const [input, setInput] = useState(filters.search)
+  const [revision, setRevision] = useState(0)
+  const restoreScroll = useRef(true)
+  const listPath = `tickets?${buildTicketQuery(filters, page)}`
+  const detail = useRef<HTMLDivElement>(null)
+  const result = useRecords<TicketPage>(listPath, token, revision)
+
+  useEffect(() => setInput(filters.search), [filters.search])
+  useEffect(() => {
+    restoreScroll.current = true
+    if (selected && window.matchMedia("(max-width: 960px)").matches) {
+      window.scrollTo(0, 0)
+      detail.current?.focus({ preventScroll: true })
+    }
+  }, [selected, scroll, listPath])
+  useEffect(() => {
+    if (!result?.data || !restoreScroll.current) return
+    restoreScroll.current = false
+    if (!selected) window.scrollTo(0, scroll)
+    else if (!window.matchMedia("(max-width: 960px)").matches) {
+      document.querySelector('[aria-label="Tickets"] tr[data-selected="true"]')?.scrollIntoView({ block: "nearest" })
+    }
+  }, [result?.data, scroll, selected])
+
+  function applyFilters(next: TicketFilters) {
+    navigate({ ...state, filters: next, page: 1, selected: null, scroll: 0 })
+  }
+
+  return <>
+    <div className="view-heading">
+      <h1>Tickets</h1>
+      <div className="refresh">
+        {result?.updatedAt && <span className="muted">Last updated <DateLabel value={result.updatedAt} /></span>}
+        <Button variant="outline" disabled={result?.pending} onClick={() => setRevision(current => current + 1)}>
+          <RefreshCw size={15} /> {result?.pending ? "Refreshing" : result?.error ? "Retry" : "Refresh"}
+        </Button>
+      </div>
+    </div>
+    <div className="workspace ticket-workspace" data-detail={Boolean(selected)}>
+      <div className="records" aria-label="Tickets">
+        <form className="filters ticket-filters" onSubmit={event => { event.preventDefault(); applyFilters({ ...filters, search: input.trim() }) }}>
+          <div className="search"><Search size={17} /><input aria-label="Search by subject or Customer email" placeholder="Search subject or email" value={input} maxLength={200} onChange={event => setInput(event.target.value)} /></div>
+          <Button variant="outline" type="submit">Search</Button>
+          <label>Status <select value={filters.status} onChange={event => applyFilters({ ...filters, status: event.target.value })}>
+            <option value="">All statuses</option>
+            {(["open", "answered", "escalated"] as const).map(status => <option key={status} value={status}>{labels[status]}</option>)}
+          </select></label>
+          <label>Updated from <input type="date" value={filters.from} onChange={event => applyFilters({ ...filters, from: event.target.value })} /></label>
+          <label>Through <input type="date" value={filters.through} onChange={event => applyFilters({ ...filters, through: event.target.value })} /></label>
+          <Button variant="outline" type="button" aria-pressed={filters.status === "escalated"} onClick={() => applyFilters({ ...filters, status: "escalated" })}>Handed off</Button>
+          <Button variant="outline" type="button" onClick={() => { setInput(""); applyFilters(emptyFilters) }}>Clear filters</Button>
+        </form>
       <Results result={result}>{data => <>
+        <div className="ticket-counts" aria-label="Ticket counts">
+          {(["all", "answered", "escalated"] as const).map(status => {
+            const value = status === "all" ? "" : status
+            return <Button variant="outline" key={status} aria-pressed={filters.status === value}
+              onClick={() => applyFilters({ ...filters, status: value })}>
+              {status === "all" ? "All Tickets" : labels[status]} <strong>{data.counts[status]}</strong>
+            </Button>
+          })}
+        </div>
         <div className="table-wrap"><table><thead><tr><th>Subject</th><th>Customer</th><th>Status</th><th>Updated</th></tr></thead>
           <tbody>{data.items.map(ticket => <tr key={ticket.id} data-selected={selected === ticket.id}>
-            <td><button className="record-link" onClick={() => select(ticket.id)} aria-pressed={selected === ticket.id}>{ticket.subject || "(No subject)"}</button></td>
+            <td><button className="record-link" onClick={() => navigate({ ...state, selected: ticket.id, scroll: window.scrollY })} aria-pressed={selected === ticket.id}>{ticket.subject || "(No subject)"}</button></td>
             <td>{ticket.customer_email}</td><td><Badge status={ticket.status} /></td><td><DateLabel value={ticket.updated_at} /></td>
           </tr>)}</tbody></table></div>
         {!data.items.length && <p className="notice">No matching Tickets.</p>}
         <div className="pagination">
-          <Button variant="outline" disabled={page === 1} onClick={() => setPage(page - 1)}><ArrowLeft size={15} /> Previous</Button>
+          <Button variant="outline" disabled={page === 1} onClick={() => navigate({ ...state, page: page - 1, selected: null, scroll: 0 })}><ArrowLeft size={15} /> Previous</Button>
           <span>Page {page}</span>
-          <Button variant="outline" disabled={!data.has_next} onClick={() => setPage(page + 1)}>Next <ArrowRight size={15} /></Button>
+          <Button variant="outline" disabled={!data.has_next} onClick={() => navigate({ ...state, page: page + 1, selected: null, scroll: 0 })}>Next <ArrowRight size={15} /></Button>
         </div>
       </>}</Results>
     </div>
-    {selected && <TicketInspector key={selected} id={selected} token={token} revision={revision} onClose={() => select(null)} />}
-  </div>
+    {selected && <div className="ticket-detail" ref={detail} tabIndex={-1}>
+      <TicketInspector key={selected} id={selected} token={token} revision={revision}
+        onClose={() => navigate({ ...state, selected: null })} />
+    </div>}
+  </div></>
 }
 
 function Events({ token, revision, openTicket }: {
@@ -223,37 +332,80 @@ function Events({ token, revision, openTicket }: {
 }
 
 function Dashboard({ session }: { session: Session }) {
-  const [view, setView] = useState<"tickets" | "events">("tickets")
-  const [selectedTicket, selectTicket] = useState<string | null>(null)
+  const operator = session.user.id
+  const storageKey = `unqueued.workspace.${operator}`
+  const [workspace, setWorkspace] = useState<WorkspaceState>(() => {
+    const saved = window.history.state?.unqueued
+    if (saved?.operator === operator) return saved.workspace
+    const stored = sessionStorage.getItem(storageKey)
+    return stored ? JSON.parse(stored) as WorkspaceState : initialWorkspace
+  })
+  const { view } = workspace
+  useEffect(() => {
+    const previous = window.history.scrollRestoration
+    window.history.scrollRestoration = "manual"
+    const restore = (event: PopStateEvent) => {
+      const saved = event.state?.unqueued
+      setWorkspace(saved?.operator === operator ? saved.workspace : initialWorkspace)
+    }
+    window.addEventListener("popstate", restore)
+    return () => {
+      window.removeEventListener("popstate", restore)
+      window.history.scrollRestoration = previous
+    }
+  }, [operator])
+  useEffect(() => {
+    sessionStorage.setItem(storageKey, JSON.stringify(workspace))
+    window.history.replaceState({ ...window.history.state, unqueued: { operator, workspace } }, "")
+  }, [operator, storageKey, workspace])
+
+  function navigate(next: WorkspaceState) {
+    window.history.replaceState({
+      ...window.history.state,
+      unqueued: { operator, workspace: { ...workspace, scroll: workspace.selected ? workspace.scroll : window.scrollY } },
+    }, "")
+    window.history.pushState({ ...window.history.state, unqueued: { operator, workspace: next } }, "")
+    setWorkspace(next)
+  }
   const [revision, setRevision] = useState(0)
   const [signOutError, setSignOutError] = useState(false)
   async function signOut() {
     try {
       const { error } = await auth!.auth.signOut({ scope: "local" })
       setSignOutError(Boolean(error))
+      if (!error) {
+        sessionStorage.removeItem(storageKey)
+        window.history.replaceState({ ...window.history.state, unqueued: undefined }, "")
+      }
     } catch {
       setSignOutError(true)
     }
   }
-  return <>
-    <header className="topbar">
+  return <div className="dashboard-shell">
+    <header className="sidebar">
       <div className="brand"><Inbox size={21} /> Unqueued</div>
-      <Button variant="outline" onClick={() => void signOut()}><LogOut size={16} /> Sign out</Button>
+      <nav aria-label="Dashboard views">
+        <button aria-current={view === "tickets" ? "page" : undefined} onClick={() => view !== "tickets" && navigate({ ...workspace, view: "tickets" })}><Inbox size={17} /> Tickets</button>
+        <button aria-current={view === "events" ? "page" : undefined} onClick={() => view !== "events" && navigate({ ...workspace, view: "events" })}><List size={17} /> Events</button>
+      </nav>
+      <div className="account">
+        <span className="muted">{session.user.email || "Operator account"}</span>
+        <Button variant="outline" onClick={() => void signOut()}><LogOut size={16} /> Sign out</Button>
+      </div>
     </header>
     <main className="dashboard">
       {signOutError && <p className="error" role="alert">Could not sign out. Try again.</p>}
-      <nav aria-label="Dashboard views">
-        <button aria-current={view === "tickets" ? "page" : undefined} onClick={() => setView("tickets")}><Inbox size={17} /> Tickets</button>
-        <button aria-current={view === "events" ? "page" : undefined} onClick={() => setView("events")}><List size={17} /> Events</button>
-      </nav>
-      <div className="view-heading"><h1>{view === "tickets" ? "Tickets" : "Events"}</h1>
-        <Button variant="outline" onClick={() => setRevision(current => current + 1)}><RefreshCw size={15} /> Refresh</Button>
-      </div>
       {view === "tickets"
-        ? <Tickets token={session.access_token} revision={revision} selected={selectedTicket} select={selectTicket} />
-        : <Events token={session.access_token} revision={revision} openTicket={id => { selectTicket(id); setView("tickets") }} />}
+        ? <Tickets token={session.access_token} state={workspace} navigate={navigate} />
+        : <>
+          <div className="view-heading"><h1>Events</h1>
+            <Button variant="outline" onClick={() => setRevision(current => current + 1)}><RefreshCw size={15} /> Refresh</Button>
+          </div>
+          <Events token={session.access_token} revision={revision}
+            openTicket={id => navigate({ ...workspace, view: "tickets", selected: id, scroll: 0 })} />
+        </>}
     </main>
-  </>
+  </div>
 }
 
 function App() {
