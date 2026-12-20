@@ -71,6 +71,8 @@ npm run dev
 
 To verify the built dashboard, run `npm run build` from the dashboard directory, restart FastAPI, and open `http://127.0.0.1:8010`.
 
+Set `VITE_GMAIL_MAILBOX` in `dashboard/.env` before building to direct Ticket links to the Client's Gmail account. Use the full mailbox email address.
+
 For synthetic support history, create an empty disposable PostgreSQL database, set `DATABASE_URL` to it, apply migrations, and run:
 
 ```powershell

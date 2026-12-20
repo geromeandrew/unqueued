@@ -85,6 +85,52 @@ def fetch_row(query, *params) -> dict[str, Any]:
 
 
 class EventPersistenceTests(unittest.TestCase):
+    def test_dashboard_filters_and_pages_events_by_first_recorded_time(self):
+        from fastapi.testclient import TestClient
+        from app.dashboard import require_operator
+        from app.main import app
+
+        with psycopg.connect(test_dsn) as connection:
+            rows = connection.execute(
+                """INSERT INTO events (gmail_message_id, status, created_at, attempts, error)
+                   SELECT 'dashboard-event-' || n, CASE WHEN n < 103 THEN 'failed' ELSE 'processed' END,
+                          CASE WHEN n = 1 THEN '2026-01-01T16:00:00Z'::timestamptz
+                               WHEN n = 102 THEN '2026-01-02T16:00:00Z'::timestamptz
+                               ELSE '2026-01-02T00:00:00Z'::timestamptz END,
+                          2, 'Private worker diagnostic'
+                   FROM generate_series(1, 103) AS n
+                   RETURNING id, gmail_message_id"""
+            ).fetchall()
+        ids = {message_id: record_id for record_id, message_id in rows}
+        oldest_id = ids["dashboard-event-1"]
+        same_time = [ids[f"dashboard-event-{n}"] for n in range(2, 102)]
+        app.dependency_overrides[require_operator] = lambda: None
+        self.addCleanup(app.dependency_overrides.pop, require_operator)
+        with TestClient(app) as client:
+            params = {
+                "status": "failed", "created_from": "2026-01-02T00:00:00+08:00",
+                "created_before": "2026-01-03T00:00:00+08:00",
+            }
+            seen = []
+            for page in range(1, 6):
+                response = client.get("/api/dashboard/events", params={**params, "page": page})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                payload = response.json()
+                self.assertEqual(payload["has_next"], page < 5)
+                seen.extend(payload["items"])
+            self.assertEqual([row["id"] for row in seen], [str(id_) for id_ in [*sorted(same_time, reverse=True), oldest_id]])
+            self.assertEqual(seen[-1]["attempts"], 2)
+            self.assertIsNone(seen[-1]["ticket_id"])
+            self.assertEqual(seen[-1]["failure_explanation"], "Unqueued could not process this email.")
+            self.assertNotIn("Private worker diagnostic", json.dumps(seen))
+            legacy = client.get("/api/dashboard/events", params=params).json()
+            self.assertEqual(len(legacy), 100)
+            self.assertNotIn(seen[-1]["id"], [row["id"] for row in legacy])
+            invalid = client.get("/api/dashboard/events", params={"page": 0})
+            self.assertEqual(invalid.status_code, 422)
+            self.assertEqual(invalid.headers["cache-control"], "no-store")
+
     def test_concurrent_claims_have_one_winner(self):
         for prior_failure in (False, True):
             with self.subTest(prior_failure=prior_failure):
@@ -148,6 +194,32 @@ class EventPersistenceTests(unittest.TestCase):
 
 
 class TicketPersistenceTests(unittest.TestCase):
+    def test_dashboard_counts_cover_all_matching_pages_and_statuses(self):
+        from fastapi.testclient import TestClient
+        from app.dashboard import require_operator
+        from app.main import app
+
+        subject = uuid4().hex
+        ids = [db.upsert_ticket(uuid4().hex, "customer@example.test", subject) for _ in range(28)]
+        db.update_ticket(ids[0], "escalated")
+        db.update_ticket(ids[1], "answered")
+        with psycopg.connect(test_dsn) as connection:
+            connection.execute("UPDATE tickets SET updated_at = '2026-01-02T00:00:00Z' WHERE subject = %s", (subject,))
+        app.dependency_overrides[require_operator] = lambda: None
+        self.addCleanup(app.dependency_overrides.pop, require_operator)
+        with TestClient(app) as client:
+            params = {
+                "q": subject, "status": "open", "include_counts": True, "page": 2,
+                "updated_from": "2026-01-02T00:00:00Z", "updated_before": "2026-01-03T00:00:00Z",
+            }
+            response = client.get("/api/dashboard/tickets", params=params)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.json()["counts"], {"all": 28, "answered": 1, "escalated": 1})
+            self.assertEqual([row["id"] for row in response.json()["items"]], [str(ids[2])])
+            params.update(page=1, updated_from="2026-01-01T00:00:00Z", updated_before="2026-01-02T00:00:00Z")
+            self.assertEqual(client.get("/api/dashboard/tickets", params=params).json()["items"], [])
+
     def test_operator_reads_ticket_and_related_event_without_raw_error(self):
         from fastapi.testclient import TestClient
 
@@ -162,6 +234,10 @@ class TicketPersistenceTests(unittest.TestCase):
         db.save_message(ticket_id, message_id, "in", customer, "Can I exchange it?")
         event = db.start_event(message_id)
         db.fail_event(event["id"], "Diagnostic for worker logs")
+        handoff_message_id = f"handoff-{uuid4()}"
+        db.save_message(ticket_id, handoff_message_id, "in", customer, "I can bring it in.")
+        handoff_event = db.start_event(handoff_message_id)
+        db.finish_event(handoff_event["id"], "processed", {"action": "escalate", "reason": "exchange-policy"})
         headers = {"Authorization": "Bearer example-token"}
 
         with (
@@ -181,11 +257,21 @@ class TicketPersistenceTests(unittest.TestCase):
             self.assertEqual([ticket["id"] for ticket in listing.json()["items"]], [str(ticket_id)])
             detail = client.get(f"/api/dashboard/tickets/{ticket_id}", headers=headers).json()
             self.assertEqual(detail["proposed_action"], "exchange")
-            self.assertEqual([message["body"] for message in detail["messages"]], ["Can I exchange it?"])
+            self.assertEqual(detail["gmail_thread_id"], message_id)
+            self.assertEqual(detail["handoff_reason"], "exchange-policy")
+            self.assertEqual([message["body"] for message in detail["messages"]],
+                             ["Can I exchange it?", "I can bring it in."])
             events = client.get("/api/dashboard/events", params={"status": "failed"}, headers=headers).json()
             linked_event = next(item for item in events if item["id"] == str(event["id"]))
             self.assertEqual(linked_event["ticket_id"], str(ticket_id))
             self.assertNotIn("Diagnostic for worker logs", json.dumps(linked_event))
+            response = client.get("/api/dashboard/events", params={"page": 1, "status": "failed"},
+                                  headers=headers)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            paged_event = next(item for item in response.json()["items"] if item["id"] == str(event["id"]))
+            self.assertEqual(paged_event, {
+                **linked_event, "failure_explanation": "Unqueued could not process this email.",
+            })
 
     def test_thread_conflict_preserves_sender_and_subject_and_refreshes_timestamp(self):
         thread_id = uuid4().hex

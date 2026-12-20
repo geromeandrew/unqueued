@@ -1,4 +1,5 @@
 from typing import Any
+from datetime import datetime
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -228,6 +229,14 @@ def replace_knowledge_base(
 
 
 def list_dashboard_tickets(q: str, handed_off: bool, page: int) -> tuple[list[Ticket], bool]:
+    rows, has_next, _ = query_dashboard_tickets(q, page, status="escalated" if handed_off else None)
+    return rows, has_next
+
+
+def query_dashboard_tickets(
+    q: str, page: int, *, status: str | None = None, updated_from: datetime | None = None,
+    updated_before: datetime | None = None, include_counts: bool = False,
+) -> tuple[list[Ticket], bool, dict[str, int]]:
     page_size = 25
     statement = select(Ticket)
     if q.strip():
@@ -236,31 +245,68 @@ def list_dashboard_tickets(q: str, handed_off: bool, page: int) -> tuple[list[Ti
             Ticket.subject.icontains(term, autoescape=True),
             Ticket.customer_email.icontains(term, autoescape=True),
         ))
-    if handed_off:
-        statement = statement.where(Ticket.status == "escalated")
+    if updated_from is not None:
+        statement = statement.where(Ticket.updated_at >= updated_from)
+    if updated_before is not None:
+        statement = statement.where(Ticket.updated_at < updated_before)
+    counts_query = statement.with_only_columns(Ticket.status, func.count()).group_by(Ticket.status)
+    if status:
+        statement = statement.where(Ticket.status == status)
     statement = statement.order_by(Ticket.updated_at.desc(), Ticket.id.desc())
     with _sessions() as session:
+        if include_counts:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         rows = list(session.scalars(statement.offset((page - 1) * page_size).limit(page_size + 1)))
-    return rows[:page_size], len(rows) > page_size
+        counts = {status: count for status, count in session.execute(counts_query)} if include_counts else {}
+    return rows[:page_size], len(rows) > page_size, {
+        "all": sum(counts.values()), "answered": counts.get("answered", 0), "escalated": counts.get("escalated", 0),
+    }
 
 
-def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message]] | None:
+def get_dashboard_ticket(ticket_id: int) -> tuple[Ticket, list[Message], str | None] | None:
+    reason = Event.result["reason"].as_string()
+    handoff_reason = (
+        select(reason)
+        .join(Message, Message.gmail_message_id == Event.gmail_message_id)
+        .where(
+            Message.ticket_id == Ticket.id, Ticket.status == "escalated",
+            Event.result["action"].as_string() == "escalate", reason.is_not(None),
+        )
+        .order_by(Event.created_at.desc(), Event.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
     with _sessions() as session:
-        ticket = session.get(Ticket, ticket_id)
-        if ticket is None:
+        row = session.execute(select(Ticket, handoff_reason).where(Ticket.id == ticket_id)).one_or_none()
+        if row is None:
             return None
+        ticket, recorded_reason = row
         messages = list(session.scalars(
             select(Message).where(Message.ticket_id == ticket_id).order_by(Message.created_at, Message.id)
         ))
-    return ticket, messages
+    return ticket, messages, recorded_reason
 
 
-def list_dashboard_events(status: str | None) -> list[tuple[Event, int | None]]:
+def list_dashboard_events(
+    status: str | None, *, page: int | None = None, created_from: datetime | None = None,
+    created_before: datetime | None = None,
+) -> tuple[list[tuple[Event, int | None]], bool]:
     statement = select(Event, Message.ticket_id).outerjoin(
         Message, Message.gmail_message_id == Event.gmail_message_id,
     )
     if status:
         statement = statement.where(Event.status == status)
-    statement = statement.order_by(Event.created_at.desc(), Event.id.desc()).limit(100)
+    if created_from is not None:
+        statement = statement.where(Event.created_at >= created_from)
+    if created_before is not None:
+        statement = statement.where(Event.created_at < created_before)
+    statement = statement.order_by(Event.created_at.desc(), Event.id.desc())
+    page_size = 100
+    if page is None:
+        statement = statement.limit(page_size)
+    else:
+        page_size = 25
+        statement = statement.offset((page - 1) * page_size).limit(page_size + 1)
     with _sessions() as session:
-        return [(event, ticket_id) for event, ticket_id in session.execute(statement)]
+        rows = [(event, ticket_id) for event, ticket_id in session.execute(statement)]
+    return rows[:page_size], len(rows) > page_size

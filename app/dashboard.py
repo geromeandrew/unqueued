@@ -5,6 +5,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import AwareDatetime
 from pydantic_settings import BaseSettings
 from app.models import Ticket
 
@@ -72,11 +73,24 @@ def tickets(
     q: Annotated[str, Query(max_length=200)] = "",
     handed_off: bool = False,
     page: Annotated[int, Query(ge=1, le=100_000)] = 1,
+    status: Literal["open", "answered", "escalated"] | None = None,
+    updated_from: AwareDatetime | None = None,
+    updated_before: AwareDatetime | None = None,
+    include_counts: bool = False,
 ):
-    from app.db import list_dashboard_tickets
+    from app.db import list_dashboard_tickets, query_dashboard_tickets
 
-    rows, has_next = list_dashboard_tickets(q, handed_off, page)
-    return {"items": [ticket_summary(ticket) for ticket in rows], "has_next": has_next}
+    if include_counts or status or updated_from or updated_before:
+        rows, has_next, counts = query_dashboard_tickets(
+            q, page, status="escalated" if handed_off else status,
+            updated_from=updated_from, updated_before=updated_before, include_counts=include_counts,
+        )
+    else:
+        rows, has_next = list_dashboard_tickets(q, handed_off, page)
+    result = {"items": [ticket_summary(ticket) for ticket in rows], "has_next": has_next}
+    if include_counts:
+        result["counts"] = counts
+    return result
 
 
 @router.get("/tickets/{ticket_id}")
@@ -86,9 +100,11 @@ def ticket_detail(ticket_id: TicketId):
     detail = get_dashboard_ticket(ticket_id)
     if detail is None:
         raise HTTPException(404, "Ticket not found")
-    ticket, messages = detail
+    ticket, messages, handoff_reason = detail
     return {
         **ticket_summary(ticket),
+        "gmail_thread_id": ticket.gmail_thread_id,
+        "handoff_reason": handoff_reason,
         "proposed_action": ticket.proposed_action,
         "messages": [
             {"id": str(message.id), "direction": message.direction, "from_address": message.from_address,
@@ -99,10 +115,18 @@ def ticket_detail(ticket_id: TicketId):
 
 
 @router.get("/events")
-def events(status: EventStatus | None = None):
+def events(
+    status: EventStatus | None = None,
+    page: Annotated[int, Query(ge=1, le=2**53 - 1)] | None = None,
+    created_from: AwareDatetime | None = None,
+    created_before: AwareDatetime | None = None,
+):
     from app.db import list_dashboard_events
 
-    return [
+    rows, has_next = list_dashboard_events(
+        status, page=page, created_from=created_from, created_before=created_before,
+    )
+    items = [
         {
             "id": str(event.id),
             "ticket_id": str(ticket_id) if ticket_id is not None else None,
@@ -112,5 +136,11 @@ def events(status: EventStatus | None = None):
             "action": (event.result or {}).get("action"),
             "reason": (event.result or {}).get("reason"),
         }
-        for event, ticket_id in list_dashboard_events(status)
+        for event, ticket_id in rows
     ]
+    if page is None:
+        return items
+    for item in items:
+        if item["status"] == "failed":
+            item["failure_explanation"] = "Unqueued could not process this email."
+    return {"items": items, "has_next": has_next}
