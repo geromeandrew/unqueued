@@ -1,11 +1,11 @@
 import { createClient } from "@supabase/supabase-js"
 import type { Session } from "@supabase/supabase-js"
-import { ArrowLeft, ArrowRight, Inbox, List, LogOut, RefreshCw, Search } from "lucide-react"
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, ChevronRight, Inbox, LogOut, RefreshCw, Search, SlidersHorizontal, UserRound } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import type { FormEvent, ReactNode } from "react"
 import { createRoot } from "react-dom/client"
+import "@fontsource-variable/dm-sans"
 import { Button } from "./button"
-import { Badge as StatusBadge } from "./components/ui/badge"
 import "./style.css"
 
 const authUrl = import.meta.env.VITE_SUPABASE_URL
@@ -51,7 +51,31 @@ const labels = {
 type Status = keyof typeof labels
 
 function Badge({ status }: { status: Status }) {
-  return <StatusBadge className={`badge ${status}`}>{labels[status]}</StatusBadge>
+  return <span className={`badge ${status}`}>{labels[status]}</span>
+}
+
+function Brand() {
+  return <div className="brand"><span className="brand-mark"><Inbox size={20} /></span>Unqueued</div>
+}
+
+function InspectorBar({ destination, onClose }: { destination: string; onClose: () => void }) {
+  return <div className="inspector-top">
+    <Button variant="outline" onClick={onClose}><ArrowLeft size={16} /> Back to {destination}</Button>
+  </div>
+}
+
+function FilterDisclosure({ active, children }: { active: boolean; children: ReactNode }) {
+  return <details className="filter-disclosure" onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
+  }} onKeyDown={event => {
+    if (event.key !== "Escape" || !event.currentTarget.open) return
+    event.preventDefault()
+    event.currentTarget.open = false
+    event.currentTarget.querySelector("summary")?.focus()
+  }}>
+    <summary className="control control-outline"><SlidersHorizontal size={16} /> Filters{active && <span className="filter-active">Active</span>}</summary>
+    <div className="filter-panel">{children}</div>
+  </details>
 }
 
 function DateLabel({ value }: { value: string }) {
@@ -65,7 +89,7 @@ function Refresh({ updatedAt, pending, error, onRefresh }: {
 }) {
   return <div className="refresh">
     {updatedAt && <span className="muted">Last updated <DateLabel value={updatedAt} /></span>}
-    <Button variant="outline" disabled={pending} onClick={onRefresh}>
+    <Button variant="outline" disabled={pending} onClick={onRefresh} className={pending ? "is-refreshing" : undefined}>
       <RefreshCw size={15} /> {pending ? "Refreshing" : error ? "Retry" : "Refresh"}
     </Button>
   </div>
@@ -158,11 +182,11 @@ function Login() {
     }
   }
   return <main className="login">
-    <div className="brand"><Inbox size={22} /> Unqueued</div>
+    <Brand />
     <h1>Operator sign-in</h1>
     <form onSubmit={signIn}>
       <label htmlFor="login">Email</label>
-      <input id="login" name="login" autoComplete="username" required />
+      <input id="login" name="login" inputMode="email" autoComplete="username" required />
       <label htmlFor="password">Password</label>
       <input id="password" name="password" type="password" autoComplete="current-password" required />
       <Button disabled={busy || !auth} type="submit">{busy ? "Signing in…" : "Sign in"}</Button>
@@ -171,18 +195,19 @@ function Login() {
   </main>
 }
 
-function TicketInspector({ result, onClose }: {
-  result?: RecordResult<TicketDetail>; onClose: () => void
+function TicketInspector({ result, outsidePage, onClose }: {
+  result?: RecordResult<TicketDetail>; outsidePage?: boolean; onClose: () => void
 }) {
   return <aside className="inspector" aria-label="Ticket details">
-    <div className="inspector-top"><Button variant="outline" onClick={onClose}>Close details</Button></div>
+    <InspectorBar destination="Tickets" onClose={onClose} />
+    {outsidePage && <p className="muted">Selected Ticket outside this page</p>}
     <Results result={result}>{ticket => <>
       <h2>{ticket.subject || "(No subject)"}</h2>
       <p className="muted">{ticket.customer_email || "Customer email unavailable"}</p>
       <Badge status={ticket.status} />
       {ticket.gmail_thread_id && <p className="gmail">
         <a href={`https://mail.google.com/mail/${gmailAccountPath}#all/${encodeURIComponent(ticket.gmail_thread_id)}`}
-          target="_blank" rel="noopener noreferrer">Open in Gmail</a>
+          target="_blank" rel="noopener noreferrer">Open in Gmail <ArrowUpRight size={15} /></a>
         <span className="muted">Use the Client mailbox to open this thread. If needed, open the link in a browser profile signed in to that mailbox.</span>
       </p>}
       {ticket.status === "answered" && <p className="muted">Unqueued sent a reply. It may have asked for clarification.</p>}
@@ -244,8 +269,9 @@ function Tickets({ token, state, navigate }: {
   const restoreScroll = useRef(true)
   const listPath = `tickets?${buildTicketQuery(filters, page)}`
   const detail = useRef<HTMLDivElement>(null)
-  const records = useRef<HTMLDivElement>(null)
+  const returnFocus = useRef<HTMLButtonElement | null>(null)
   const result = useRecords<TicketPage>(listPath, token, revision)
+  const counts = result?.data?.counts
   const detailResult = useRecords<TicketDetail>(selected ? `tickets/${selected}` : null, token, revision)
   const activeTicket = detailResult?.data
   const outsidePage = activeTicket && result?.data && !result.data.items.some(ticket => ticket.id === selected)
@@ -262,72 +288,81 @@ function Tickets({ token, state, navigate }: {
   useEffect(() => setInput(filters.search), [filters.search])
   useEffect(() => {
     restoreScroll.current = true
-    if (selected && records.current?.getClientRects().length === 0) {
-      window.scrollTo(0, 0)
-      detail.current?.focus({ preventScroll: true })
-    }
   }, [selected, scroll, listPath])
   useEffect(() => {
-    if (!result?.data) return
     if (selected) {
-      records.current?.querySelector('[data-selected="true"]')?.scrollIntoView({ block: "nearest" })
-    } else if (restoreScroll.current) {
+      window.scrollTo(0, 0)
+      detail.current?.focus({ preventScroll: true })
+    } else {
+      returnFocus.current?.focus({ preventScroll: true })
+      returnFocus.current = null
+    }
+  }, [selected])
+  useEffect(() => {
+    if (!result?.data) return
+    if (!selected && restoreScroll.current) {
       restoreScroll.current = false
       window.scrollTo(0, scroll)
     }
-  }, [result?.data, outsidePage, scroll, selected])
+  }, [result?.data, scroll, selected])
 
   function applyFilters(next: TicketFilters) {
     navigate({ ...state, filters: next, page: 1, selected: null, scroll: 0 })
   }
 
   return <>
-    <div className="view-heading">
-      <h1>Tickets</h1>
+    <div className="view-heading" data-detail={Boolean(selected)}>
+      <h1>{selected ? "Ticket details" : "Tickets"}</h1>
       <Refresh updatedAt={lastSuccess?.path === listPath ? lastSuccess.time : undefined}
         pending={refreshing} error={refreshError} onRefresh={() => setRevision(current => current + 1)} />
     </div>
     <div className="workspace ticket-workspace" data-detail={Boolean(selected)}>
-      <div className="records" ref={records} aria-label="Tickets">
+      <div className="records" aria-label="Tickets">
+        <div className="list-controls">
+        <div className="ticket-counts" role="group" aria-label="Filter by Ticket status">
+          {(["all", "answered", "escalated"] as const).map(status => {
+            const value = status === "all" ? "" : status
+            return <button type="button" key={status} aria-pressed={filters.status === value}
+              onClick={() => applyFilters({ ...filters, status: value })}>
+              <span>{status === "all" ? "All Tickets" : labels[status]}</span>
+              {counts && <strong>{counts[status].toLocaleString()}</strong>}
+            </button>
+          })}
+        </div>
         <form className="filters ticket-filters" onSubmit={event => { event.preventDefault(); applyFilters({ ...filters, search: input.trim() }) }}>
-          <div className="search"><Search size={17} /><input aria-label="Search by subject or Customer email" placeholder="Search subject or email" value={input} maxLength={200} onChange={event => setInput(event.target.value)} /></div>
-          <Button variant="outline" type="submit">Search</Button>
+          <div className="search-row">
+            <div className="search"><Search size={17} /><input type="search" aria-label="Search by subject or Customer email" placeholder="Search subject or email" value={input} maxLength={200} onChange={event => setInput(event.target.value)} /></div>
+            <Button variant="outline" type="submit" className="search-submit"><Search size={17} /><span>Search</span></Button>
+          </div>
+          <FilterDisclosure active={Boolean(filters.status || filters.from || filters.through)}>
           <label>Status <select value={filters.status} onChange={event => applyFilters({ ...filters, status: event.target.value as TicketFilters["status"] })}>
             <option value="">All statuses</option>
             {ticketStatuses.map(status => <option key={status} value={status}>{labels[status]}</option>)}
           </select></label>
           <label>Updated from <input type="date" value={filters.from} onChange={event => applyFilters({ ...filters, from: event.target.value })} /></label>
           <label>Through <input type="date" value={filters.through} onChange={event => applyFilters({ ...filters, through: event.target.value })} /></label>
-          <Button variant="outline" type="button" aria-pressed={filters.status === "escalated"} onClick={() => applyFilters({ ...filters, status: "escalated" })}>Handed off</Button>
           <Button variant="outline" type="button" onClick={() => { setInput(""); applyFilters(emptyFilters) }}>Clear filters</Button>
+          </FilterDisclosure>
         </form>
-      <Results result={result}>{data => <>
-        <div className="ticket-counts" aria-label="Ticket counts">
-          {(["all", "answered", "escalated"] as const).map(status => {
-            const value = status === "all" ? "" : status
-            return <Button variant="outline" key={status} aria-pressed={filters.status === value}
-              onClick={() => applyFilters({ ...filters, status: value })}>
-              {status === "all" ? "All Tickets" : labels[status]} <strong>{data.counts[status]}</strong>
-            </Button>
-          })}
         </div>
-        {outsidePage && <div className="selected-ticket" data-selected="true">
-          <span className="muted">Selected Ticket outside this page</span>
-          <strong>{activeTicket.subject || "(No subject)"}</strong>
-          <Badge status={activeTicket.status} />
-        </div>}
+      <section className="record-surface" aria-label="Ticket results">
+      <Results result={result}>{data => <>
         <div className="table-wrap"><table><thead><tr><th>Subject</th><th>Customer</th><th>Status</th><th>Updated</th></tr></thead>
           <tbody>{data.items.map(ticket => <tr key={ticket.id} data-selected={selected === ticket.id}>
-            <td><button className="record-link" onClick={() => navigate({ ...state, selected: ticket.id, scroll: window.scrollY })} aria-pressed={selected === ticket.id}>{ticket.subject || "(No subject)"}</button></td>
-            <td>{ticket.customer_email}</td><td><Badge status={ticket.status} /></td><td><DateLabel value={ticket.updated_at} /></td>
+            <td><button className="record-link" onClick={event => {
+              returnFocus.current = event.currentTarget
+              navigate({ ...state, selected: ticket.id, scroll: window.scrollY })
+            }} aria-pressed={selected === ticket.id}><span>{ticket.subject || "(No subject)"}<small className="mobile-customer">{ticket.customer_email}</small></span><ChevronRight className="row-chevron" size={15} /></button></td>
+            <td className="customer-column">{ticket.customer_email}</td><td><Badge status={ticket.status} /></td><td><DateLabel value={ticket.updated_at} /></td>
           </tr>)}</tbody></table></div>
         {!data.items.length && <p className="notice">No matching Tickets.</p>}
         <Pagination page={page} hasNext={data.has_next}
           onPage={page => navigate({ ...state, page, selected: null, scroll: 0 })} />
       </>}</Results>
+      </section>
     </div>
     {selected && <div className="ticket-detail" ref={detail} tabIndex={-1}>
-      <TicketInspector key={selected} result={detailResult}
+      <TicketInspector key={selected} result={detailResult} outsidePage={outsidePage}
         onClose={() => navigate({ ...state, selected: null })} />
     </div>}
   </div></>
@@ -341,6 +376,7 @@ function Events({ token, state, navigate, openTicket }: {
   const inspector = useRef<HTMLElement>(null)
   const records = useRef<HTMLDivElement>(null)
   const returnFocus = useRef<HTMLButtonElement | null>(null)
+  const listScroll = useRef(0)
   const query = new URLSearchParams({ page: String(page) })
   if (status) query.set("status", status)
   if (from) query.set("created_from", localDateBoundary(from))
@@ -350,9 +386,13 @@ function Events({ token, state, navigate, openTicket }: {
   const detailId = detail?.id
 
   useEffect(() => {
-    if (detailId) inspector.current?.focus()
+    if (detailId) {
+      window.scrollTo(0, 0)
+      inspector.current?.focus({ preventScroll: true })
+    }
     else if (returnFocus.current) {
-      returnFocus.current.focus()
+      returnFocus.current.focus({ preventScroll: true })
+      window.scrollTo(0, listScroll.current)
       returnFocus.current = null
     }
   }, [detailId])
@@ -367,33 +407,38 @@ function Events({ token, state, navigate, openTicket }: {
   }
 
   return <>
-    <div className="view-heading">
-      <h1>Events</h1>
+    <div className="view-heading" data-detail={Boolean(detail)}>
+      <h1>{detail ? "Event details" : "Events"}</h1>
       <Refresh updatedAt={result?.updatedAt} pending={result?.pending} error={result?.error}
         onRefresh={() => setRevision(current => current + 1)} />
     </div>
-    <div className="filters">
+    {!detail && <div className="filters event-filters">
+      <Button variant="outline" aria-pressed={status === "failed"} onClick={() => applyFilters({ status: "failed" })}>Failed</Button>
+      <FilterDisclosure active={Boolean(status || from || through)}>
       <label>Status <select value={status} onChange={event => applyFilters({ status: event.target.value as EventView["status"] })}>
         <option value="">All statuses</option>
         {eventStatuses.map(value => <option key={value} value={value}>{labels[value]}</option>)}
       </select></label>
       <label>Recorded from <input type="date" value={from} onChange={event => applyFilters({ from: event.target.value })} /></label>
       <label>Through <input type="date" value={through} onChange={event => applyFilters({ through: event.target.value })} /></label>
-      <Button variant="outline" aria-pressed={status === "failed"} onClick={() => applyFilters({ status: "failed" })}>Failed</Button>
       <Button variant="outline" onClick={() => navigate(initialEvents)}>Clear filters</Button>
-    </div>
+      </FilterDisclosure>
+    </div>}
     <Results result={result}>{data => <div className="workspace event-workspace" data-detail={Boolean(detail)}>
-      <div className="records" ref={records}>
+      <div className="records record-surface" ref={records}>
         <div className="table-wrap"><table><thead><tr><th>Event</th><th>Status</th><th>Attempts</th><th>First recorded</th></tr></thead>
           <tbody>{data.items.map(event => <tr key={event.id} data-selected={selected === event.id}>
-            <td><button className="record-link" aria-pressed={selected === event.id} onClick={() => navigate({ ...state, selected: event.id })}>Event {event.id}</button></td>
+            <td><button className="record-link" aria-pressed={selected === event.id} onClick={() => {
+              listScroll.current = window.scrollY
+              navigate({ ...state, selected: event.id })
+            }}><span>Event {event.id}</span><ChevronRight className="row-chevron" size={15} /></button></td>
             <td><Badge status={event.status} /></td><td>{event.attempts}</td><td><DateLabel value={event.created_at} /></td>
           </tr>)}</tbody></table></div>
         {!data.items.length && <p className="notice">No matching Events.</p>}
         <Pagination page={page} hasNext={data.has_next} onPage={page => navigate({ ...state, page, selected: null })} />
       </div>
       {detail && <aside className="inspector event-detail" aria-label="Event details" ref={inspector} tabIndex={-1}>
-        <div className="inspector-top"><Button variant="outline" onClick={closeDetails}>Close details</Button></div>
+        <InspectorBar destination="Events" onClose={closeDetails} />
         <Badge status={detail.status} /><h2>Event {detail.id}</h2>
         <dl><dt>First recorded</dt><dd><DateLabel value={detail.created_at} /></dd><dt>Attempts</dt><dd>{detail.attempts}</dd>
           {detail.action && <><dt>Outcome</dt><dd>{detail.action}</dd></>}
@@ -466,15 +511,19 @@ function Dashboard({ session }: { session: Session }) {
     }
   }
   return <div className="dashboard-shell">
-    <header className="sidebar">
-      <div className="brand"><Inbox size={21} /> Unqueued</div>
+    <header className="app-header">
+      <div className="header-inner">
+      <Brand />
       <nav aria-label="Dashboard views">
         <button aria-current={view === "tickets" ? "page" : undefined} onClick={() => view !== "tickets" && navigate({ ...workspace, view: "tickets" })}><Inbox size={17} /> Tickets</button>
-        <button aria-current={view === "events" ? "page" : undefined} onClick={() => view !== "events" && navigate({ ...workspace, view: "events" })}><List size={17} /> Events</button>
+        <button aria-current={view === "events" ? "page" : undefined} onClick={() => view !== "events" && navigate({ ...workspace, view: "events" })}><Activity size={17} /> Events</button>
       </nav>
       <div className="account">
-        <span className="muted">{session.user.email || "Operator account"}</span>
+        <div className="account-identity"><span className="avatar"><UserRound size={16} /></span>
+          <div><strong>Operator</strong><span className="muted">{session.user.email || "Signed in"}</span></div>
+        </div>
         <Button variant="outline" onClick={() => void signOut()}><LogOut size={16} /> Sign out</Button>
+      </div>
       </div>
     </header>
     <main className="dashboard">
